@@ -1,0 +1,38 @@
+# Python의 store + products 형식도 허용합니다. 두 형식을 섞지 마세요.
+stores:
+  - slug: example-store
+    channel_id: replace-with-first-channel
+    products:
+      - name: "상품 A"
+        url: "https://brand.naver.com/example-store/products/1234567890"
+      - name: "상품 B"
+        id: "1234567891"
+  - slug: second-store
+    channel_id: replace-with-second-channel
+    products:
+      - name: "상품 C"
+        url: "https://m.brand.naver.com/second-store/products/2234567890"
+
+monitor:
+  # 모든 스토어를 합친 동시 조회 수입니다. 1은 순차 조회입니다.
+  concurrency: 3
+  interval_min_seconds: 300
+  interval_max_seconds: 600
+  # 묶음 사이 대기 시간입니다.
+  between_products_min_seconds: 2
+  between_products_max_seconds: 5
+  api_timeout_seconds: 15
+  api_max_attempts: 2
+  cooldown_seconds: 900
+  rate_limit_cooldown_seconds: 1800
+  headless: true
+  notify_initial_in_stock: false
+
+notifications:
+  discord_enabled: true
+  telegram_enabled: false
+  max_total_attempts: 6
+  retry_base_seconds: 2
+  retry_max_seconds: 60
+
+database: var/monitor.sqlite

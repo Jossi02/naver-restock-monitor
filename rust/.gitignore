@@ -1,0 +1,6 @@
+/target/
+!Cargo.lock
+/var/
+*.sqlite*
+.env
+/config.yaml
