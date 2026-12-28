@@ -169,12 +169,16 @@ class RestockMonitor:
         failures: dict[str, DeliveryFailure],
         now: datetime,
     ) -> None:
-        existing = self.snapshot.pending.get(alert.product_id)
+        failures = {
+            channel: failure
+            for channel, failure in failures.items()
+            if failure.attempts < self.config.notifications.max_total_attempts
+        }
         if not failures:
             self.snapshot.pending.pop(alert.product_id, None)
             return
         if (
-            existing is None
+            alert.product_id not in self.snapshot.pending
             and len(self.snapshot.pending)
             >= self.config.notifications.max_pending_alerts
         ):
@@ -183,14 +187,6 @@ class RestockMonitor:
                 alert.product_name,
             )
             return
-        delay = max(
-            self.dispatcher.pending_retry_delay(
-                max(failure.attempts for failure in failures.values())
-            ),
-            max(
-                failure.error.retry_after_seconds or 0 for failure in failures.values()
-            ),
-        )
         self.snapshot.pending[alert.product_id] = PendingAlert(
             product_id=alert.product_id,
             product_name=alert.product_name,
@@ -199,8 +195,21 @@ class RestockMonitor:
             channel_attempts={
                 channel: failure.attempts for channel, failure in failures.items()
             },
-            next_attempt_at=(now + timedelta(seconds=delay)).isoformat(),
+            channel_next_attempt_at={
+                channel: self._pending_retry_at(
+                    now, failure.attempts, failure.error.retry_after_seconds
+                )
+                for channel, failure in failures.items()
+            },
         )
+
+    def _pending_retry_at(
+        self, now: datetime, attempts: int, retry_after_seconds: float | None
+    ) -> str:
+        delay = max(
+            self.dispatcher.pending_retry_delay(attempts), retry_after_seconds or 0
+        )
+        return (now + timedelta(seconds=delay)).isoformat()
 
     def retry_pending(
         self,
@@ -208,48 +217,53 @@ class RestockMonitor:
         stop_event: threading.Event | None = None,
     ) -> None:
         current_time = now or self._now()
+        max_attempts = self.config.notifications.max_total_attempts
         for product_id, pending in list(self.snapshot.pending.items()):
             if stop_event is not None and stop_event.is_set():
                 break
-            try:
-                due_at = datetime.fromisoformat(pending.next_attempt_at)
-            except ValueError:
-                due_at = current_time
-            if due_at > current_time:
-                continue
             alert = Alert(
                 product_id=pending.product_id,
                 product_name=pending.product_name,
                 product_url=pending.product_url,
                 occurred_at=pending.occurred_at,
             )
-            next_attempt_at = current_time
             for channel, attempts in list(pending.channel_attempts.items()):
                 if stop_event is not None and stop_event.is_set():
                     break
-                failure = self.dispatcher.send_once(alert, channel)
-                handled_at = max(current_time, self._now())
-                if failure is None:
-                    del pending.channel_attempts[channel]
-                    product_state = self.snapshot.products.setdefault(
-                        product_id, ProductState()
-                    )
-                    product_state.last_alert_at = handled_at.isoformat()
-                    LOGGER.info(
-                        "보류 알림 전송 성공: %s (%s)", pending.product_name, channel
-                    )
-                elif not failure.retryable:
-                    del pending.channel_attempts[channel]
+                if attempts >= max_attempts:
                     LOGGER.error(
-                        "보류 알림 영구 실패: %s (%s): %s",
+                        "시도 한도를 소진한 보류 알림을 제거합니다: %s (%s, 총 %s회)",
                         pending.product_name,
                         channel,
-                        failure,
+                        attempts,
                     )
                 else:
+                    due_at = datetime.fromisoformat(
+                        pending.channel_next_attempt_at[channel]
+                    )
+                    if due_at > current_time:
+                        continue
+                    failure = self.dispatcher.send_once(alert, channel)
+                    handled_at = max(current_time, self._now())
                     attempts += 1
-                    if attempts >= self.config.notifications.max_total_attempts:
-                        del pending.channel_attempts[channel]
+                    if failure is None:
+                        product_state = self.snapshot.products.setdefault(
+                            product_id, ProductState()
+                        )
+                        product_state.last_alert_at = handled_at.isoformat()
+                        LOGGER.info(
+                            "보류 알림 전송 성공: %s (%s)",
+                            pending.product_name,
+                            channel,
+                        )
+                    elif not failure.retryable:
+                        LOGGER.error(
+                            "보류 알림 영구 실패: %s (%s): %s",
+                            pending.product_name,
+                            channel,
+                            failure,
+                        )
+                    elif attempts >= max_attempts:
                         LOGGER.error(
                             "보류 알림 최종 실패: %s (%s, 총 %s회)",
                             pending.product_name,
@@ -257,28 +271,24 @@ class RestockMonitor:
                             attempts,
                         )
                     else:
+                        next_attempt_at = self._pending_retry_at(
+                            handled_at, attempts, failure.retry_after_seconds
+                        )
                         pending.channel_attempts[channel] = attempts
-                        delay = max(
-                            self.dispatcher.pending_retry_delay(attempts),
-                            failure.retry_after_seconds or 0,
-                        )
-                        next_attempt_at = max(
-                            next_attempt_at,
-                            handled_at + timedelta(seconds=delay),
-                        )
+                        pending.channel_next_attempt_at[channel] = next_attempt_at
                         LOGGER.warning(
                             "보류 알림 재시도 실패: %s (%s, %s회)",
                             pending.product_name,
                             channel,
                             attempts,
                         )
+                        self.store.save(self.snapshot)
+                        continue
+                del pending.channel_attempts[channel]
+                del pending.channel_next_attempt_at[channel]
                 if not pending.channel_attempts:
                     del self.snapshot.pending[product_id]
-                else:
-                    pending.next_attempt_at = next_attempt_at.isoformat()
                 self.store.save(self.snapshot)
-                if stop_event is not None and stop_event.is_set():
-                    break
 
     def run_cycle(self, stop_event: threading.Event | None = None) -> CycleSummary:
         self.retry_pending(stop_event=stop_event)

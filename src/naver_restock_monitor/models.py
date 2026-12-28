@@ -114,7 +114,7 @@ class PendingAlert:
     product_url: str
     occurred_at: str
     channel_attempts: dict[str, int]
-    next_attempt_at: str
+    channel_next_attempt_at: dict[str, str]
 
 
 @dataclass

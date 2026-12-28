@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import json
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
+
+import pytest
 
 from naver_restock_monitor.models import (
     Alert,
@@ -82,8 +86,7 @@ class SequenceClient:
 
 def make_monitor(
     path: Path,
-    notifier: FakeNotifier,
-    *,
+    *notifiers: FakeNotifier,
     notify_initial: bool = False,
     settings: NotificationSettings | None = None,
     current_time: datetime = NOW,
@@ -94,7 +97,7 @@ def make_monitor(
         notifications=settings,
     )
     dispatcher = NotificationDispatcher(
-        [notifier], config.notifications, sleep=lambda _seconds: None
+        notifiers, config.notifications, sleep=lambda _seconds: None
     )
     return RestockMonitor(
         config,
@@ -248,7 +251,9 @@ def test_provider_retry_after_schedules_pending_at_least_120_seconds(
     )
     observe_at(monitor, StockState.OUT_OF_STOCK, NOW)
     observe_at(monitor, StockState.IN_STOCK, NOW + timedelta(seconds=1))
-    retry_at = datetime.fromisoformat(monitor.snapshot.pending["123"].next_attempt_at)
+    retry_at = datetime.fromisoformat(
+        monitor.snapshot.pending["123"].channel_next_attempt_at["discord"]
+    )
     assert retry_at >= handled_at + timedelta(seconds=120)
 
 
@@ -320,14 +325,129 @@ def test_pending_alert_stops_after_max_total_attempts(tmp_path: Path) -> None:
     monitor = make_monitor(tmp_path, notifier, settings=settings)
     observe(monitor, StockState.OUT_OF_STOCK)
     observe(monitor, StockState.IN_STOCK)
-    pending = monitor.snapshot.pending["123"]
-    pending.next_attempt_at = NOW.isoformat()
-    monitor.retry_pending(NOW)
+    monitor.retry_pending(NOW + timedelta(minutes=1))
     assert monitor.snapshot.pending == {}
 
 
-def test_stop_during_pending_retry_saves_mutation_and_enters_final_cleanup(
+@pytest.mark.parametrize("immediate,total", [(1, 1), (1, 2), (3, 3), (3, 6)])
+def test_attempt_limit_is_respected_after_restart(
+    tmp_path: Path, immediate: int, total: int
+) -> None:
+    settings = NotificationSettings(
+        max_immediate_attempts=immediate, max_total_attempts=total
+    )
+    notifier = FakeNotifier([NotificationError("temporary") for _ in range(total + 1)])
+    monitor = make_monitor(tmp_path, notifier, settings=settings)
+    observe(monitor, StockState.OUT_OF_STOCK)
+    observe(monitor, StockState.IN_STOCK)
+    assert len(notifier.sent) == immediate
+    queued_on_disk = bool(monitor.store.load().pending)
+
+    monitor = make_monitor(tmp_path, notifier, settings=settings)
+    for minute in range(10, 10 * (total + 2), 10):
+        monitor.retry_pending(NOW + timedelta(minutes=minute))
+
+    assert len(notifier.sent) == total
+    assert queued_on_disk is (immediate < total)
+    assert monitor.store.load().pending == {}
+
+
+def test_legacy_pending_drops_exhausted_channel_and_sends_unattempted_channel(
     tmp_path: Path,
+) -> None:
+    discord = FakeNotifier(name="discord")
+    telegram = FakeNotifier(name="telegram")
+    settings = NotificationSettings(max_immediate_attempts=1, max_total_attempts=1)
+    path = make_monitor(tmp_path, discord, telegram, settings=settings).store.path
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "pending": {
+                    "123": {
+                        "product_id": "123",
+                        "product_name": "상품",
+                        "product_url": "https://example.invalid/123",
+                        "occurred_at": NOW.isoformat(),
+                        "channel_attempts": {"discord": 1, "telegram": 0},
+                        "next_attempt_at": NOW.isoformat(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monitor = make_monitor(tmp_path, discord, telegram, settings=settings)
+    monitor.retry_pending(NOW)
+
+    assert discord.sent == []
+    assert len(telegram.sent) == 1
+    assert monitor.store.load().pending == {}
+
+
+def test_pending_channels_keep_independent_retry_times_after_restart(
+    tmp_path: Path,
+) -> None:
+    settings = NotificationSettings(max_immediate_attempts=1, max_total_attempts=3)
+    discord = FakeNotifier(
+        [NotificationError("rate limited", retry_after_seconds=600)], name="discord"
+    )
+    telegram = FakeNotifier(
+        [
+            NotificationError("temporary"),
+            NotificationError("rate limited", retry_after_seconds=900),
+        ],
+        name="telegram",
+    )
+    monitor = make_monitor(tmp_path, discord, telegram, settings=settings)
+    observe(monitor, StockState.OUT_OF_STOCK)
+    observe(monitor, StockState.IN_STOCK)
+
+    monitor = make_monitor(tmp_path, discord, telegram, settings=settings)
+    monitor.retry_pending(NOW + timedelta(seconds=120))
+    assert (len(discord.sent), len(telegram.sent)) == (1, 2)
+
+    monitor = make_monitor(tmp_path, discord, telegram, settings=settings)
+    monitor.retry_pending(NOW + timedelta(seconds=599))
+    assert (len(discord.sent), len(telegram.sent)) == (1, 2)
+    monitor.retry_pending(NOW + timedelta(seconds=600))
+    assert (len(discord.sent), len(telegram.sent)) == (2, 2)
+    assert monitor.store.load().pending["123"].channel_attempts == {"telegram": 2}
+    monitor.retry_pending(NOW + timedelta(seconds=1019))
+    assert len(telegram.sent) == 2
+    monitor.retry_pending(NOW + timedelta(seconds=1020))
+    assert len(telegram.sent) == 3
+    assert monitor.store.load().pending == {}
+
+
+def test_stop_before_initial_send_preserves_channel_at_zero_attempts(
+    tmp_path: Path,
+) -> None:
+    notifier = FakeNotifier()
+    settings = NotificationSettings(max_immediate_attempts=1, max_total_attempts=1)
+    monitor = make_monitor(tmp_path, notifier, settings=settings)
+    observe(monitor, StockState.OUT_OF_STOCK)
+    stop_event = threading.Event()
+    stop_event.set()
+    monitor.process_observation(
+        monitor.config.products[0],
+        FetchResult(StockState.IN_STOCK, "test"),
+        NOW,
+        stop_event,
+    )
+
+    assert notifier.sent == []
+    monitor = make_monitor(tmp_path, notifier, settings=settings)
+    assert monitor.snapshot.pending["123"].channel_attempts == {"discord": 0}
+    monitor.retry_pending(NOW + timedelta(minutes=1))
+    assert len(notifier.sent) == 1
+    assert monitor.store.load().pending == {}
+
+
+@pytest.mark.parametrize("retry_fails", [False, True])
+def test_stop_during_pending_retry_saves_mutation_and_enters_final_cleanup(
+    tmp_path: Path, retry_fails: bool
 ) -> None:
     stop_event = threading.Event()
 
@@ -335,6 +455,8 @@ def test_stop_during_pending_retry_saves_mutation_and_enters_final_cleanup(
         def send(self, alert: Alert) -> None:
             super().send(alert)
             stop_event.set()
+            if retry_fails:
+                raise NotificationError("rate limited", retry_after_seconds=600)
 
     class TrackingClient(UnusedClient):
         def __init__(self) -> None:
@@ -342,23 +464,6 @@ def test_stop_during_pending_retry_saves_mutation_and_enters_final_cleanup(
 
         def close(self) -> None:
             self.closed = True
-
-    class MemoryStateStore(JsonStateStore):
-        def __init__(self, snapshot: StateSnapshot) -> None:
-            super().__init__(tmp_path / "unused-state.json")
-            self.snapshot = snapshot
-            self.save_count = 0
-            self.last_saved_channels: dict[str, dict[str, int]] = {}
-
-        def load(self) -> StateSnapshot:
-            return self.snapshot
-
-        def save(self, snapshot: StateSnapshot) -> None:
-            self.save_count += 1
-            self.last_saved_channels = {
-                product_id: dict(pending.channel_attempts)
-                for product_id, pending in snapshot.pending.items()
-            }
 
     snapshot = StateSnapshot(
         pending={
@@ -368,7 +473,7 @@ def test_stop_during_pending_retry_saves_mutation_and_enters_final_cleanup(
                 "https://example.invalid/123",
                 NOW.isoformat(),
                 {"discord": 1, "telegram": 1},
-                NOW.isoformat(),
+                {"discord": NOW.isoformat(), "telegram": NOW.isoformat()},
             ),
             "456": PendingAlert(
                 "456",
@@ -376,11 +481,12 @@ def test_stop_during_pending_retry_saves_mutation_and_enters_final_cleanup(
                 "https://example.invalid/456",
                 NOW.isoformat(),
                 {"discord": 1},
-                NOW.isoformat(),
+                {"discord": NOW.isoformat()},
             ),
         }
     )
-    store = MemoryStateStore(snapshot)
+    store = JsonStateStore(tmp_path / "state.json")
+    store.save(snapshot)
     client = TrackingClient()
     discord = StopAfterSendNotifier([None], name="discord")
     telegram = FakeNotifier([None], name="telegram")
@@ -401,15 +507,21 @@ def test_stop_during_pending_retry_saves_mutation_and_enters_final_cleanup(
         now=lambda: NOW,
     )
 
-    monitor.run(once=True, stop_event=stop_event)
+    with patch.object(store, "save", wraps=store.save) as save:
+        monitor.run(once=True, stop_event=stop_event)
 
     assert len(discord.sent) == 1
     assert telegram.sent == []
-    assert store.last_saved_channels == {
-        "123": {"telegram": 1},
-        "456": {"discord": 1},
-    }
-    assert store.save_count >= 2
+    assert save.call_count >= 2
+    if retry_fails:
+        snapshot.pending["123"].channel_attempts["discord"] = 2
+        snapshot.pending["123"].channel_next_attempt_at["discord"] = (
+            NOW + timedelta(seconds=600)
+        ).isoformat()
+    else:
+        del snapshot.pending["123"].channel_attempts["discord"]
+        del snapshot.pending["123"].channel_next_attempt_at["discord"]
+    assert store.load().pending == snapshot.pending
     assert client.closed is True
     assert discord.closed is True
     assert telegram.closed is True
@@ -462,8 +574,6 @@ def test_run_closes_client_after_unexpected_fetch_exception(tmp_path: Path) -> N
         NotificationDispatcher([notifier], config.notifications),
         JsonStateStore(config.state_file),
     )
-    import pytest
-
     with pytest.raises(RuntimeError):
         monitor.run(once=True)
     assert client.closed is True
@@ -490,8 +600,6 @@ def test_once_persists_rate_limit_and_reports_cooldown(tmp_path: Path) -> None:
         JsonStateStore(config.state_file),
         now=lambda: NOW,
     )
-    import pytest
-
     with pytest.raises(CooldownActiveError):
         monitor.run(once=True)
     assert monitor.snapshot.blocked_until == "2026-01-01T12:30:00+09:00"
@@ -512,8 +620,6 @@ def test_saved_rate_limit_prevents_new_browser_session(tmp_path: Path) -> None:
         store,
         now=lambda: NOW,
     )
-    import pytest
-
     with pytest.raises(CooldownActiveError):
         monitor.run(once=True)
     assert client.start_count == 0
