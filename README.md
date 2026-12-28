@@ -4,6 +4,8 @@
 
 > 네이버·Discord·Telegram의 공식 또는 제휴 프로젝트가 아닙니다. 네이버 내부 endpoint나 schema가 바뀌면 동작하지 않을 수 있으며, CAPTCHA·로그인·접근 제한 우회와 자동 구매 기능은 제공하지 않습니다.
 
+**상품 URL만으로 등록하려면** [Rust 데스크톱 앱 사용법](rust/README.md)을 참고하세요. Tauri 앱에서 상품을 등록하고 재고별로 검색하거나 PC 알림을 받을 수 있습니다. 아래 안내는 기존 Python 버전 기준입니다.
+
 ## Overview
 
 - `soldout`과 `productStatusType`을 함께 확인하는 보수적인 재고 판정

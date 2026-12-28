@@ -30,3 +30,14 @@ jobs:
       - run: cargo run --locked -- --config config.example.yaml --check-config
         env:
           DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/123/fixture"
+
+  desktop:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+      - run: node --check ui/app.js
+      - run: cargo build --locked --features desktop --bin restock-desktop

@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, Monitor, Product},
+    config::{Config, Link, Monitor, Product},
     notify::{backoff, channels, retry_ms},
     state::{State, Stock, ms, now},
 };
@@ -68,7 +68,10 @@ impl Browser {
     }
     async fn launch(m: &Monitor, page: &str, origin: &str) -> Result<Self> {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
-        let mut child = Command::new(m.chromedriver_path.as_deref().unwrap_or("chromedriver"))
+        let mut driver_cmd = Command::new(m.chromedriver_path.as_deref().unwrap_or("chromedriver"));
+        #[cfg(windows)]
+        driver_cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        let mut child = driver_cmd
             .arg(format!("--port={port}"))
             .kill_on_drop(true)
             .stdout(Stdio::null())
@@ -131,6 +134,74 @@ impl Browser {
             return Err(e);
         }
         Ok(b)
+    }
+
+    pub async fn discover(m: &Monitor, link: &Link, db: &State) -> Result<(String, String, Stock)> {
+        ensure!(
+            db.blocked("stock").await? <= now(),
+            "현재 조회 제한 중입니다. 잠시 후 다시 시도하세요."
+        );
+        let b = Self::launch(m, &link.url(), "https://brand.naver.com")
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "Chrome을 열지 못했습니다. Chrome과 ChromeDriver 경로 및 버전을 확인하세요."
+                )
+            })?;
+        let result = b.inspect(m, link, db).await;
+        b.close().await;
+        result
+    }
+
+    async fn inspect(
+        &self,
+        m: &Monitor,
+        link: &Link,
+        db: &State,
+    ) -> Result<(String, String, Stock)> {
+        let value: Value = self
+            .driver
+            .execute(
+                include_str!("discover.js"),
+                vec![json!(self.origin), json!(link.slug), json!(link.id)],
+            )
+            .await?
+            .convert()?;
+        if let Some(status) = value["blocked"].as_u64() {
+            let delay = if status == 429 {
+                m.rate_limit_cooldown_seconds
+            } else {
+                m.cooldown_seconds
+            };
+            db.pause("stock", now() + ms(delay)).await?;
+            anyhow::bail!("스토어가 조회를 제한했습니다. 대기 시간이 지난 뒤 다시 시도하세요.");
+        }
+        let channel = value["channel"].as_str().context(
+            "이 상품의 스토어 채널을 확인할 수 없습니다. 공개된 상품 상세 주소인지 확인하세요.",
+        )?;
+        let title = value["title"]
+            .as_str()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let name = if title.is_empty() {
+            format!("{} · {}", link.slug, link.id)
+        } else {
+            title.chars().take(512).collect()
+        };
+        let p = link.product(channel, &name)?;
+        // Confirm the endpoint and establish the initial state before subscribing.
+        let reply = self.fetch(&[&p], m).await?.remove(0);
+        if let Some(delay) = reply.cooldown(m) {
+            db.pause("stock", now().saturating_add(delay)).await?;
+            anyhow::bail!("스토어가 조회를 제한했습니다. 대기 시간이 지난 뒤 다시 시도하세요.");
+        }
+        ensure!(
+            reply.stock() != Stock::Unknown,
+            "현재 이 상품의 재고 응답을 확인할 수 없습니다. 잠시 후 다시 시도하세요."
+        );
+        Ok((channel.into(), name, reply.stock()))
     }
 
     pub async fn close(mut self) {
@@ -240,7 +311,32 @@ mod tests {
         let wakes = Default::default();
         let b = Browser::launch(&c.monitor, &origin, &origin).await?;
         let mode = std::env::var("RESTOCK_TEST_MODE")?;
-        if mode == "limits" {
+        if mode == "discover" {
+            for i in 1..=5 {
+                b.driver
+                    .goto(format!("{origin}/fixture/products/{i}"))
+                    .await?;
+                b.driver
+                    .execute_async(
+                        "const done=arguments[0]; window.ready.then(()=>done(true));",
+                        vec![],
+                    )
+                    .await?;
+                let link = Link::parse(&format!(
+                    "https://m.brand.naver.com/fixture/products/{i}?ref=share"
+                ))?;
+                let result = b.inspect(&c.monitor, &link, &db).await;
+                match i {
+                    1 => assert_eq!(result?, ("A".into(), "테스트 상품".into(), Stock::In)),
+                    2 => assert_eq!(result?, ("B".into(), "테스트 상품".into(), Stock::Out)),
+                    3 | 4 => assert!(result.is_err()),
+                    _ => {
+                        assert!(result.is_err());
+                        assert!(db.blocked("stock").await? > now() + 3_500_000);
+                    }
+                }
+            }
+        } else if mode == "limits" {
             // Two different channels with the same item ID. One returns 429.
             let summary = b.cycle(&c, &db, &wakes).await?;
             assert!(summary.paused);
