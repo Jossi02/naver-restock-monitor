@@ -21,27 +21,25 @@ class JsonStateStore:
         self.last_recovery_path: Path | None = None
 
     def load(self) -> StateSnapshot:
-        if not self.path.exists():
-            return StateSnapshot()
         try:
+            try:
+                self.path.stat()
+            except FileNotFoundError:
+                return StateSnapshot()
             raw = json.loads(self.path.read_text(encoding="utf-8"))
             return self._decode(raw)
-        except (
-            OSError,
-            UnicodeError,
-            json.JSONDecodeError,
-            TypeError,
-            ValueError,
-        ):
+        except OSError as exc:
+            raise StateStoreError(f"상태 파일을 읽지 못했습니다: {self.path}") from exc
+        except (TypeError, ValueError):
             recovered = self._quarantine_corrupt_file()
             self.last_recovery_path = recovered
             return StateSnapshot()
 
     def save(self, snapshot: StateSnapshot) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = self._encode(snapshot)
         temp_path: Path | None = None
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
                 "w",
                 encoding="utf-8",
@@ -113,13 +111,27 @@ class JsonStateStore:
                 if not isinstance(channel, str):
                     raise ValueError("invalid pending channel")
                 parsed_attempts[channel] = _nonnegative_int(count)
+            if "channel_next_attempt_at" in value:
+                next_attempts = value["channel_next_attempt_at"]
+                if (
+                    not isinstance(next_attempts, Mapping)
+                    or next_attempts.keys() != parsed_attempts.keys()
+                ):
+                    raise ValueError("invalid pending channel schedule")
+                parsed_next_attempts = {
+                    channel: _required_timestamp(next_attempts[channel])
+                    for channel in parsed_attempts
+                }
+            else:
+                legacy_time = _required_timestamp(value.get("next_attempt_at"))
+                parsed_next_attempts = dict.fromkeys(parsed_attempts, legacy_time)
             pending[product_id] = PendingAlert(
                 product_id=_required_string(value.get("product_id")),
                 product_name=_required_string(value.get("product_name")),
                 product_url=_required_string(value.get("product_url")),
                 occurred_at=_required_timestamp(value.get("occurred_at")),
                 channel_attempts=parsed_attempts,
-                next_attempt_at=_required_timestamp(value.get("next_attempt_at")),
+                channel_next_attempt_at=parsed_next_attempts,
             )
         return StateSnapshot(
             version=1,
@@ -150,7 +162,12 @@ class JsonStateStore:
                     "product_url": alert.product_url,
                     "occurred_at": alert.occurred_at,
                     "channel_attempts": alert.channel_attempts,
-                    "next_attempt_at": alert.next_attempt_at,
+                    "channel_next_attempt_at": alert.channel_next_attempt_at,
+                    # Older v1 readers share one deadline across all channels.
+                    "next_attempt_at": max(
+                        alert.channel_next_attempt_at.values(),
+                        key=datetime.fromisoformat,
+                    ),
                 }
                 for product_id, alert in snapshot.pending.items()
             },
