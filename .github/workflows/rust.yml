@@ -1,0 +1,32 @@
+name: Rust monitor
+on:
+  pull_request:
+    paths:
+      - "rust/**"
+      - "config.example.yaml"
+      - ".github/workflows/rust.yml"
+  push:
+    branches: [main]
+    paths:
+      - "rust/**"
+      - "config.example.yaml"
+      - ".github/workflows/rust.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo run --locked -- --config config.example.yaml --check-config
+        env:
+          DISCORD_WEBHOOK_URL: "https://discord.com/api/webhooks/123/fixture"
