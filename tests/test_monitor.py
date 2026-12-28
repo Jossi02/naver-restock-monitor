@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -203,7 +204,9 @@ def test_initial_in_stock_is_configurable(tmp_path: Path) -> None:
     assert len(enabled.sent) == 1
 
 
-def test_notification_retries_then_succeeds(tmp_path: Path) -> None:
+def test_notification_retries_then_succeeds(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     settings = NotificationSettings(
         discord_enabled=True,
         max_immediate_attempts=3,
@@ -215,9 +218,43 @@ def test_notification_retries_then_succeeds(tmp_path: Path) -> None:
     observe(monitor, StockState.IN_STOCK)
     assert len(notifier.sent) == 2
     assert monitor.snapshot.pending == {}
+    assert "최종 실패" not in caplog.text
 
 
-def test_non_retryable_notification_failure_is_not_pending(tmp_path: Path) -> None:
+@pytest.mark.parametrize("attempts", [1, 3])
+@pytest.mark.parametrize("level", [logging.WARNING, logging.ERROR])
+def test_exhausted_immediate_attempts_log_final_failure_once_per_channel(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, attempts: int, level: int
+) -> None:
+    settings = NotificationSettings(
+        discord_enabled=True,
+        telegram_enabled=True,
+        max_immediate_attempts=attempts,
+        max_total_attempts=attempts,
+    )
+    discord, telegram = (
+        FakeNotifier(
+            [NotificationError("private detail") for _ in range(attempts)], name=name
+        )
+        for name in ("discord", "telegram")
+    )
+    monitor = make_monitor(tmp_path, discord, telegram, settings=settings)
+    observe(monitor, StockState.OUT_OF_STOCK)
+    with caplog.at_level(level):
+        observe(monitor, StockState.IN_STOCK)
+
+    assert len(discord.sent) == len(telegram.sent) == attempts
+    assert monitor.snapshot.pending == monitor.store.load().pending == {}
+    assert [record.levelno for record in caplog.records] == [logging.ERROR] * 2
+    assert sorted(caplog.messages) == [
+        f"알림 최종 실패: 테스트 상품 ({channel}, 총 {attempts}회)"
+        for channel in ("discord", "telegram")
+    ]
+
+
+def test_non_retryable_notification_failure_is_not_pending(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     settings = NotificationSettings(
         discord_enabled=True,
         max_immediate_attempts=3,
@@ -229,6 +266,9 @@ def test_non_retryable_notification_failure_is_not_pending(tmp_path: Path) -> No
     observe(monitor, StockState.IN_STOCK)
     assert len(notifier.sent) == 1
     assert monitor.snapshot.pending == {}
+    assert [record.levelno for record in caplog.records] == [logging.ERROR]
+    assert "영구 실패" in caplog.text
+    assert "최종 실패" not in caplog.text
 
 
 def test_provider_retry_after_schedules_pending_at_least_120_seconds(
@@ -315,7 +355,9 @@ def test_pending_alert_is_deduplicated_and_bounded(tmp_path: Path) -> None:
     assert list(monitor.snapshot.pending) == ["123"]
 
 
-def test_pending_alert_stops_after_max_total_attempts(tmp_path: Path) -> None:
+def test_pending_alert_stops_after_max_total_attempts(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     settings = NotificationSettings(
         discord_enabled=True,
         max_immediate_attempts=1,
@@ -325,8 +367,18 @@ def test_pending_alert_stops_after_max_total_attempts(tmp_path: Path) -> None:
     monitor = make_monitor(tmp_path, notifier, settings=settings)
     observe(monitor, StockState.OUT_OF_STOCK)
     observe(monitor, StockState.IN_STOCK)
+    assert len(notifier.sent) == 1
+    assert monitor.store.load().pending["123"].channel_attempts == {"discord": 1}
+    assert [record.levelno for record in caplog.records] == [logging.WARNING]
+    assert "일시 실패" in caplog.text
+    assert "최종 실패" not in caplog.text
+
+    caplog.clear()
     monitor.retry_pending(NOW + timedelta(minutes=1))
+    assert len(notifier.sent) == 2
     assert monitor.snapshot.pending == {}
+    assert [record.levelno for record in caplog.records] == [logging.ERROR]
+    assert "최종 실패" in caplog.text
 
 
 @pytest.mark.parametrize("immediate,total", [(1, 1), (1, 2), (3, 3), (3, 6)])
@@ -422,7 +474,7 @@ def test_pending_channels_keep_independent_retry_times_after_restart(
 
 
 def test_stop_before_initial_send_preserves_channel_at_zero_attempts(
-    tmp_path: Path,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     notifier = FakeNotifier()
     settings = NotificationSettings(max_immediate_attempts=1, max_total_attempts=1)
@@ -438,6 +490,8 @@ def test_stop_before_initial_send_preserves_channel_at_zero_attempts(
     )
 
     assert notifier.sent == []
+    assert [record.levelno for record in caplog.records] == [logging.WARNING]
+    assert "최종 실패" not in caplog.text
     monitor = make_monitor(tmp_path, notifier, settings=settings)
     assert monitor.snapshot.pending["123"].channel_attempts == {"discord": 0}
     monitor.retry_pending(NOW + timedelta(minutes=1))

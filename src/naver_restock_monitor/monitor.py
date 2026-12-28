@@ -151,17 +151,25 @@ class RestockMonitor:
                 product.name,
                 ", ".join(sorted(result.successes)),
             )
+        pending: dict[str, DeliveryFailure] = {}
         for channel, failure in result.failures.items():
-            log = LOGGER.warning if failure.error.retryable else LOGGER.error
-            kind = "일시 실패" if failure.error.retryable else "영구 실패"
-            log(
-                "%s 알림 %s(%s): %s",
-                product.name,
-                kind,
-                channel,
-                failure.error,
-            )
-        self._enqueue(alert, result.retryable_failures, handled_at)
+            if not failure.error.retryable:
+                LOGGER.error(
+                    "%s 알림 영구 실패(%s): %s", product.name, channel, failure.error
+                )
+            elif failure.attempts >= self.config.notifications.max_total_attempts:
+                LOGGER.error(
+                    "알림 최종 실패: %s (%s, 총 %s회)",
+                    product.name,
+                    channel,
+                    failure.attempts,
+                )
+            else:
+                LOGGER.warning(
+                    "%s 알림 일시 실패(%s): %s", product.name, channel, failure.error
+                )
+                pending[channel] = failure
+        self._enqueue(alert, pending, handled_at)
 
     def _enqueue(
         self,
@@ -169,11 +177,6 @@ class RestockMonitor:
         failures: dict[str, DeliveryFailure],
         now: datetime,
     ) -> None:
-        failures = {
-            channel: failure
-            for channel, failure in failures.items()
-            if failure.attempts < self.config.notifications.max_total_attempts
-        }
         if not failures:
             self.snapshot.pending.pop(alert.product_id, None)
             return
