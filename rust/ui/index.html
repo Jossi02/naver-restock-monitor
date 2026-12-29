@@ -77,6 +77,10 @@
   <dialog id="settings" aria-labelledby="settingsTitle">
     <form id="options">
       <h2 id="settingsTitle">모니터 설정</h2>
+      <fieldset id="browserMode" hidden><legend>브라우저</legend>
+        <label><input type="checkbox" id="backgroundChrome">일반 Chrome을 백그라운드에서 실행</label>
+        <p>Headless를 끄고 별도 Windows 데스크톱에서 임시 프로필로 실행합니다. 창을 분리할 수 없으면 조회를 중단합니다.</p>
+      </fieldset>
       <fieldset><legend>조회 방식</legend>
         <label><input type="checkbox" id="pageOptions">상품 페이지에서 옵션별 재고 확인</label>
         <p>자동 조회가 허용된 상품에만 사용하세요. 한 번에 한 상품씩 확인하며 모든 옵션의 재입고를 알립니다. 끄면 옵션 기록과 대기 중인 옵션 알림을 삭제합니다.</p>

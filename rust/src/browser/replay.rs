@@ -29,6 +29,17 @@ fn fixtures() -> Result<Vec<Value>> {
 #[tokio::test]
 #[ignore = "requires Chrome and ChromeDriver, uses loopback only"]
 async fn page_restock() -> Result<()> {
+    replay(false).await
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "requires Windows, Chrome and ChromeDriver, uses loopback only"]
+async fn background_page_restock() -> Result<()> {
+    replay(true).await
+}
+
+async fn replay(background: bool) -> Result<()> {
     let mut items = fixtures()?;
     let count = items.len();
     assert_eq!(count, 4);
@@ -53,6 +64,8 @@ async fn page_restock() -> Result<()> {
     let db = &app.db;
     let mut c = Config::desktop(products, root.path().join("test.sqlite"), 3, false, false)?;
     c.monitor.page_options = true;
+    c.monitor.background_chrome = background;
+    c.monitor.headless = !background;
     c.monitor.session_setup_wait_seconds = 0.35;
     c.monitor.between_products_min_seconds = 0.;
     c.monitor.between_products_max_seconds = 0.;
@@ -143,9 +156,30 @@ async fn page_restock() -> Result<()> {
         }
     });
     let b = Browser::launch(&c.monitor, "about:blank", &origin).await?;
+    #[cfg(windows)]
+    let profile = b
+        .background
+        .as_ref()
+        .map(|chrome| chrome.profile.path().to_owned());
     let wakes = Default::default();
     let start = std::time::Instant::now();
     let result = async {
+        if background {
+            let devtools =
+                thirtyfour::extensions::cdp::ChromeDevTools::new(b.driver.handle.clone());
+            let cmd = devtools
+                .execute_cdp("Browser.getBrowserCommandLine")
+                .await?;
+            let args = cmd["arguments"]
+                .as_array()
+                .context("missing Chrome arguments")?;
+            assert!(args.iter().any(|a| a == "--enable-automation"));
+            assert!(
+                !args
+                    .iter()
+                    .any(|a| a.as_str().unwrap().starts_with("--headless"))
+            );
+        }
         for round in 0..rounds {
             let summary = b.cycle(&c, db, &wakes).await?;
             ensure!(
@@ -188,6 +222,13 @@ async fn page_restock() -> Result<()> {
     }
     .await;
     b.close().await;
+    #[cfg(windows)]
+    if background {
+        assert!(
+            !profile.unwrap().exists(),
+            "temporary profile left behind after close"
+        );
+    }
     responder.abort();
     assert!(responder.await.unwrap_err().is_cancelled());
     db.pool.close().await;

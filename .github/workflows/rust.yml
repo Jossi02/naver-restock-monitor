@@ -41,3 +41,4 @@ jobs:
       - uses: actions/checkout@v7
       - run: node --check ui/app.js
       - run: cargo build --locked --features desktop --bin restock-desktop
+      - run: cargo test --locked --features desktop --lib

@@ -66,6 +66,9 @@ pub struct Monitor {
     pub backoff_max_seconds: f64,
     pub session_setup_wait_seconds: f64,
     pub headless: bool,
+    // Only Catalog can select a separate Windows desktop. CLI headless:false stays visible.
+    #[serde(skip)]
+    pub background_chrome: bool,
     pub chrome_binary: Option<String>,
     pub chromedriver_path: Option<String>,
     pub session_refresh_after_cycles: u32,
@@ -90,6 +93,7 @@ impl Default for Monitor {
             backoff_max_seconds: 30.,
             session_setup_wait_seconds: 4.,
             headless: true,
+            background_chrome: false,
             chrome_binary: None,
             chromedriver_path: None,
             session_refresh_after_cycles: 100,
