@@ -76,7 +76,11 @@ async fn snapshot(app: State<'_, Arc<Desktop>>) -> Reply<Snapshot> {
     let effective = restock_v2::throttle::Pace::load(&c.db)
         .await
         .map_err(message)?
-        .limit(settings.concurrency);
+        .limit(if settings.page_options {
+            1
+        } else {
+            settings.concurrency
+        });
     let paused_until = c.db.blocked("stock").await.map_err(message)?;
     let s = app.session.lock().unwrap();
     Ok(Snapshot {

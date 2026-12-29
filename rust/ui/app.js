@@ -55,6 +55,25 @@ function showLog(open) {
 }
 $("watch").onclick = () => showLog(false);
 $("log").onclick = () => showLog(true);
+let variantKey;
+function renderVariants() {
+  const row = data.rows.find(item => item.key === variantKey);
+  if (!row) return $("variants").close();
+  $("variantName").textContent = row.name;
+  const term = $("variantQuery").value.trim().toLowerCase();
+  const items = row.variants.filter(v => v.label.toLowerCase().includes(term));
+  const available = items.filter(v => v.available).length;
+  $("variantCount").textContent = row.variants.length
+    ? "조회 결과 "+items.length+"개  ·  판매 중 "+available+"개  ·  품절 "+(items.length-available)+"개"
+    : "현재 옵션 상태를 확인할 수 없습니다.";
+  $("variantList").replaceChildren(...items.map(v => {
+    const li = el("li");
+    const stock = availability(v);
+    li.append(el("strong",v.label),el("span",states[stock],"stock "+stock));
+    return li;
+  }));
+}
+$("variantQuery").oninput = renderVariants;
 function renderRows() {
   if (!data) return;
   const counts = {all:data.rows.length, yes:0, no:0, unknown:0};
@@ -64,13 +83,27 @@ function renderRows() {
     const stock = availability(row);
     counts[stock]++;
     if (filter !== "all" && stock !== filter) continue;
-    if (!(row.name+" "+row.url).toLowerCase().includes(term)) continue;
+    const variants = row.variants || [];
+    const match = (row.name+" "+row.url).toLowerCase().includes(term);
+    if (!match && !variants.some(v => v.label.toLowerCase().includes(term))) continue;
     const tr = el("tr");
     const detail = tr.insertCell();
     const name = el("strong",row.name);
     name.title = row.name;
     const link = new URL(row.url);
     detail.append(name,el("small",link.pathname.split("/")[1]+" · "+row.key.split("/")[1]));
+    if (variants.length) {
+      const count = variants.filter(v => v.available).length;
+      const button = el("button","옵션 "+count+" / "+variants.length+"개 판매 중 ›","variantButton");
+      button.onclick = () => {
+        variantKey=row.key;
+        $("variantQuery").value = match ? "" : term;
+        renderVariants();
+        $("variants").showModal();
+        $("variantList").scrollTop=0;
+      };
+      detail.append(button);
+    }
     tr.insertCell().append(el("span",states[stock],"stock "+stock));
     tr.insertCell().append(el("time",stamp(row.checked)));
     const del = el("button",undefined,"plain");
@@ -112,7 +145,7 @@ function draw() {
   status.textContent = paused ? "조회 대기" : adding ? "등록 중" : labels[phase] || "중지됨";
   status.className = "badge" + (paused ? " paused" : (phase || adding) ? " on" : "");
   const providers = ["PC",settings.discord && "Discord",settings.telegram && "Telegram"].filter(Boolean);
-  const limit = data.effective < settings.concurrency
+  const limit = settings.page_options ? "옵션별 순차 조회" : data.effective < settings.concurrency
     ? "자동 조절 "+data.effective+"개 / 상한 "+settings.concurrency+"개"
     : "최대 "+settings.concurrency+"개씩 조회";
   $("summary").textContent = limit+"  ·  "+(paused
@@ -130,6 +163,7 @@ function draw() {
       "상품을 추가하거나 삭제하려면 모니터를 중지하세요.";
   warn(error?.message || data.issue);
   renderRows();
+  if ($("variants").open) renderVariants();
   $("noHistory").hidden = !!history.length;
   $("events").replaceChildren(...history.map(([,name,ms]) => {
     const li=el("li");
@@ -184,17 +218,20 @@ $("remove").onclick = () => {
 $("preferences").onclick = () => {
   if (!data) return;
   const s=data.settings;
+  $("pageOptions").checked=!!s.page_options;
+  $("parallel").hidden=!!s.page_options;
   $("options").elements.concurrency.value=String(s.concurrency);
   $("discord").checked=s.discord;
   $("telegram").checked=s.telegram;
   $("settingError").textContent="";
   $("settings").showModal();
 };
+$("pageOptions").onchange=() => $("parallel").hidden=$("pageOptions").checked;
 $("cancelSettings").onclick = () => $("settings").close();
 $("options").onsubmit = e => {
   e.preventDefault();
   const settings={concurrency:Number($("options").elements.concurrency.value),
-    discord:$("discord").checked,telegram:$("telegram").checked};
+    page_options:$("pageOptions").checked,discord:$("discord").checked,telegram:$("telegram").checked};
   act("configure",{settings},() => {
     $("settings").close();
     toast("설정을 저장했습니다.");

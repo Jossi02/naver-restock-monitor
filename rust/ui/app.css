@@ -67,6 +67,15 @@ td:last-child button { margin:auto }
 td:last-child button:enabled:hover { background:#ffedf0; color:#bd3249 }
 td strong,td small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 td small { margin-top:3px }
+.variantButton { padding:4px 0; margin-top:4px; border:0; color:var(--blue); background:transparent; font-size:13px }
+.variantButton:hover { text-decoration:underline }
+#variants { width:min(490px,94vw) }
+#variants .search { width:100% }
+#variantList { max-height:44vh; overflow:auto }
+#variantList li { padding:10px 4px; font-size:14px }
+#variantList .stock { flex:none }
+#variantCount { font-size:13px; color:var(--muted) }
+#variants .actions { display:flex }
 tr:last-child td { border:0 }
 ul { padding:0; list-style:none }
 li { padding:18px 24px; border-bottom:1px solid var(--border) }

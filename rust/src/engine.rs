@@ -132,6 +132,9 @@ pub async fn run(
     stop: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     db.retain(&c.products, &notify::channels(c)).await?;
+    if !c.monitor.page_options {
+        db.clear_options().await?;
+    }
     let wakes = Default::default();
     let mut session = None;
     let result = tokio::select! {

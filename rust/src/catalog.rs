@@ -1,6 +1,7 @@
 use crate::{
     browser::Browser,
     config::{Config, Link, Product},
+    options::{Snapshot, Variant},
     state::{State, Stock, now},
 };
 use anyhow::{Result, ensure};
@@ -13,6 +14,8 @@ pub struct Catalog {
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub page_options: bool,
     pub concurrency: usize,
     pub discord: bool,
     pub telegram: bool,
@@ -20,6 +23,7 @@ pub struct Settings {
 
 #[derive(Serialize)]
 pub struct Row {
+    pub variants: Vec<Variant>,
     pub key: String,
     pub name: String,
     pub url: String,
@@ -36,6 +40,7 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS preferences(
                 id INTEGER PRIMARY KEY, concurrency INTEGER NOT NULL, discord INTEGER NOT NULL, telegram INTEGER NOT NULL);
             INSERT OR IGNORE INTO preferences VALUES(1,3,0,0);
+            CREATE TABLE IF NOT EXISTS page_mode(id INTEGER PRIMARY KEY CHECK(id=1));
             CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY,name TEXT NOT NULL,at INTEGER NOT NULL);
             CREATE TRIGGER IF NOT EXISTS desktop_alert AFTER INSERT ON pending WHEN NEW.channel='desktop'
             BEGIN
@@ -56,6 +61,9 @@ impl Catalog {
         .fetch_one(&self.db.pool)
         .await?;
         Ok(Settings {
+            page_options: sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM page_mode)")
+                .fetch_one(&self.db.pool)
+                .await?,
             concurrency: concurrency as usize,
             discord,
             telegram,
@@ -64,22 +72,36 @@ impl Catalog {
 
     pub async fn configure(&self, s: Settings) -> Result<()> {
         self.config(vec![], s)?;
+        let mut tx = self.db.pool.begin().await?;
         sqlx::query("UPDATE preferences SET concurrency=?, discord=?,telegram=? WHERE id=1")
             .bind(s.concurrency as i64)
             .bind(s.discord)
             .bind(s.telegram)
-            .execute(&self.db.pool)
+            .execute(&mut *tx)
             .await?;
+        if s.page_options {
+            sqlx::query("INSERT OR IGNORE INTO page_mode VALUES(1)")
+                .execute(&mut *tx)
+                .await?;
+        } else {
+            sqlx::query("DELETE FROM page_mode")
+                .execute(&mut *tx)
+                .await?;
+            State::clear_options_in(&mut tx).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
     fn config(&self, items: Vec<Product>, s: Settings) -> Result<Config> {
-        Config::desktop(
+        let mut c = Config::desktop(
             items,
             self.path.clone(),
             s.concurrency,
             s.discord,
             s.telegram,
-        )
+        )?;
+        c.monitor.page_options = s.page_options;
+        Ok(c)
     }
     pub async fn monitor(&self) -> Result<Config> {
         let rows = sqlx::query_as::<_, (String, String, String)>(
@@ -95,22 +117,28 @@ impl Catalog {
         self.config(products, self.settings().await?)
     }
     pub async fn list(&self) -> Result<Vec<Row>> {
-        let rows = sqlx::query_as::<_, (String, String, String, Option<bool>, Option<i64>)>(
-            "SELECT items.product,name,url,observed,checked_ms
-            FROM items LEFT JOIN stock USING(product) ORDER BY items.rowid DESC",
+        let rows = sqlx::query_as::<_, (String, String, String, Option<bool>, Option<i64>,Option<String>)>(
+            "SELECT items.product,name,url,observed,checked_ms,variants
+            FROM items LEFT JOIN stock USING(product) LEFT JOIN option_stock USING(product) ORDER BY items.rowid DESC",
         )
         .fetch_all(&self.db.pool)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(key, name, url, available, checked)| Row {
-                key,
-                name,
-                url,
-                available,
-                checked,
+        rows.into_iter()
+            .map(|(key, name, url, available, checked, variants)| {
+                Ok(Row {
+                    variants: if available.is_some() {
+                        serde_json::from_str(variants.as_deref().unwrap_or("[]"))?
+                    } else {
+                        vec![]
+                    },
+                    key,
+                    name,
+                    url,
+                    available,
+                    checked,
+                })
             })
-            .collect())
+            .collect()
     }
     pub async fn history(&self) -> Result<Vec<(i64, String, i64)>> {
         Ok(
@@ -136,7 +164,14 @@ impl Catalog {
         Ok(name)
     }
 
-    async fn insert(&self, link: &Link, channel: &str, name: &str, stock: Stock) -> Result<()> {
+    async fn insert(
+        &self,
+        link: &Link,
+        channel: &str,
+        name: &str,
+        observation: impl Into<Snapshot>,
+    ) -> Result<()> {
+        let Snapshot { stock, variants } = observation.into();
         let product = link.product(channel, name)?;
         ensure!(stock != Stock::Unknown, "재고 미확인");
         let mut tx = self.db.pool.begin().await?;
@@ -156,11 +191,22 @@ impl Catalog {
             .bind(now())
             .execute(&mut *tx)
             .await?;
+        if !variants.is_empty() {
+            sqlx::query("INSERT INTO option_stock VALUES(?,?)")
+                .bind(&product.key)
+                .bind(serde_json::to_string(&variants)?)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(())
     }
     pub async fn remove(&self, key: &str) -> Result<()> {
         let mut tx = self.db.pool.begin().await?;
+        sqlx::query("DELETE FROM pending WHERE instr(product,?||'#')=1")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
         for sql in [
             "DELETE FROM items WHERE product=?",
             "DELETE FROM pending WHERE product=?",
@@ -176,6 +222,116 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn observed(a: bool, b: bool) -> Snapshot {
+        Snapshot {
+            stock: Stock::In,
+            variants: vec![
+                Variant {
+                    id: "10".into(),
+                    label: "블랙 / 240".into(),
+                    available: a,
+                },
+                Variant {
+                    id: "20".into(),
+                    label: "블랙 / 250".into(),
+                    available: b,
+                },
+                Variant {
+                    id: "30".into(),
+                    label: "화이트 / 230".into(),
+                    available: true,
+                },
+            ],
+        }
+    }
+
+    #[tokio::test]
+    async fn variant_jobs_survive_restart_and_are_cancelled_individually() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy.sqlite");
+        let app = Catalog::open(&path).await?;
+        let mut s = app.settings().await?;
+        assert!(!s.page_options);
+        s.page_options = true;
+        app.configure(s).await?;
+        let link = Link::parse("https://brand.naver.com/demo/products/123")?;
+        app.insert(&link, "A", "상품", observed(false, false))
+            .await?;
+        let c = app.monitor().await?;
+        assert!(c.monitor.page_options);
+        let p = &c.products[0];
+        let channels = ["desktop", "discord", "telegram"];
+        assert_eq!(app.list().await?[0].variants.len(), 3);
+        assert!(app.history().await?.is_empty());
+        app.db
+            .record(p, Stock::Unknown, false, &channels, now())
+            .await?;
+        assert!(app.list().await?[0].variants.is_empty());
+        app.db.pool.close().await;
+        drop(app);
+        let app = Catalog::open(&path).await?;
+        assert!(app.settings().await?.page_options);
+        let mut both = observed(true, true);
+        both.variants.reverse();
+        assert!(
+            app.db
+                .record_snapshot(p, &both, false, &channels, now())
+                .await?
+        );
+        app.db.retain(&c.products, &channels).await?;
+        let count =
+            || sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM pending").fetch_one(&app.db.pool);
+        assert_eq!(count().await?, 6);
+        assert_eq!(app.history().await?.len(), 2);
+        assert!(
+            !app.db
+                .record_snapshot(p, &both, false, &channels, now())
+                .await?
+        );
+        assert_eq!(count().await?, 6);
+        app.db
+            .record_snapshot(p, &observed(false, true), false, &channels, now())
+            .await?;
+        assert_eq!(count().await?, 3);
+        assert_eq!(
+            app.db.next("discord").await?.unwrap().name,
+            "상품 · 블랙 / 250"
+        );
+        app.remove(&p.key).await?;
+        assert_eq!(count().await?, 0);
+        app.insert(&link, "A", "상품", observed(false, true))
+            .await?;
+        assert!(
+            app.db
+                .record_snapshot(p, &both, false, &channels, now())
+                .await?
+        );
+        s.page_options = false;
+        app.configure(s).await?;
+        assert!(app.list().await?[0].variants.is_empty());
+        assert_eq!(count().await?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changed_labels_and_deleted_variants_are_new_baselines() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = Catalog::open(&dir.path().join("test.sqlite")).await?;
+        let p = crate::tests::item("A/1");
+        let observe = async |snapshot: &Snapshot| {
+            app.db
+                .record_snapshot(&p, snapshot, true, &["desktop"], now())
+                .await
+        };
+        assert!(!observe(&observed(false, false)).await?);
+        let mut updated = observed(true, true);
+        updated.variants[0].label = "레드 / 240".into();
+        updated.variants.remove(1);
+        assert!(!observe(&updated).await?);
+        assert!(!observe(&observed(true, true)).await?);
+        assert!(app.history().await?.is_empty());
+        Ok(())
+    }
     #[test]
     fn only_canonical_brand_product_links_are_used() -> Result<()> {
         let target = "https://brand.naver.com/shop-name/products/42";

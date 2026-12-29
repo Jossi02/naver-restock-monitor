@@ -44,7 +44,7 @@
             <button data-filter="no">품절 <b>0</b></button>
             <button data-filter="unknown">미확인 <b>0</b></button>
           </div>
-          <label class="search"><i data-icon="search"></i><input type="search" id="query" aria-label="상품 검색" placeholder="상품명, 스토어 검색"></label>
+          <label class="search"><i data-icon="search"></i><input type="search" id="query" aria-label="상품 및 옵션 검색" placeholder="상품명, 스토어, 옵션"></label>
         </div>
         <div class="empty" id="empty">
           <img src="parcel.svg" alt="">
@@ -66,10 +66,22 @@
       <ul id="events"></ul>
     </section>
   </main>
+  <dialog id="variants" aria-labelledby="variantTitle">
+    <h2 id="variantTitle">옵션별 재고</h2>
+    <p id="variantName"></p>
+    <label class="search"><i data-icon="search"></i><input type="search" id="variantQuery" aria-label="옵션 검색" placeholder="색상 또는 사이즈 검색"></label>
+    <p id="variantCount" aria-live="polite"></p>
+    <ul id="variantList"></ul>
+    <form method="dialog" class="actions"><button>닫기</button></form>
+  </dialog>
   <dialog id="settings" aria-labelledby="settingsTitle">
     <form id="options">
       <h2 id="settingsTitle">모니터 설정</h2>
-      <fieldset><legend>동시 조회 상한</legend>
+      <fieldset><legend>조회 방식</legend>
+        <label><input type="checkbox" id="pageOptions">상품 페이지에서 옵션별 재고 확인</label>
+        <p>자동 조회가 허용된 상품에만 사용하세요. 한 번에 한 상품씩 확인하며 모든 옵션의 재입고를 알립니다. 끄면 옵션 기록과 대기 중인 옵션 알림을 삭제합니다.</p>
+      </fieldset>
+      <fieldset id="parallel"><legend>동시 조회 상한</legend>
         <div id="caps"></div>
         <p>요청 제한이 발생하면 동시 조회 수를 절반으로 줄입니다. 대기 후 세 주기 연속 정상 확인하면 한 개씩 늘립니다.</p>
       </fieldset>

@@ -54,6 +54,7 @@ pub struct Product {
 #[derive(Deserialize)]
 #[serde(default)]
 pub struct Monitor {
+    pub page_options: bool,
     pub concurrency: usize,
     pub interval_min_seconds: f64,
     pub interval_max_seconds: f64,
@@ -77,6 +78,7 @@ pub struct Monitor {
 impl Default for Monitor {
     fn default() -> Self {
         Self {
+            page_options: false,
             concurrency: 3,
             interval_min_seconds: 300.,
             interval_max_seconds: 600.,

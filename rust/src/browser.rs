@@ -1,8 +1,11 @@
 mod navigation;
+#[cfg(test)]
+mod replay;
 
 use crate::{
     config::{Config, Link, Monitor, Product},
     notify::{backoff, channels, retry_ms},
+    options::{Snapshot, product_stock},
     state::{State, Stock, ms, now},
     throttle::Pace,
 };
@@ -54,15 +57,11 @@ impl Reply {
         if !(200..300).contains(&self.status) {
             return Stock::Unknown;
         }
-        match (self.soldout.as_bool(), self.product_status_type.as_str()) {
-            (Some(true), Some("OUTOFSTOCK")) => Stock::Out,
-            (Some(false), Some("SALE")) => Stock::In,
-            _ => Stock::Unknown,
-        }
+        product_stock(&self.soldout, &self.product_status_type)
     }
     fn cooldown(&self, m: &Monitor) -> Option<i64> {
         let floor = match self.status {
-            401 | 403 => m.cooldown_seconds,
+            401 | 403 | 419 => m.cooldown_seconds,
             429 => m.rate_limit_cooldown_seconds,
             503 => return self.retry.as_deref().and_then(retry_ms).filter(|n| *n > 0),
             _ => return None,
@@ -85,6 +84,11 @@ impl Browser {
     pub async fn start(c: &Config, db: &State) -> Result<Option<Self>> {
         if db.blocked("stock").await? > now() {
             return Ok(None);
+        }
+        if c.monitor.page_options {
+            return Self::launch(&c.monitor, "about:blank", "https://brand.naver.com")
+                .await
+                .map(Some);
         }
         let link = Link::parse(&c.products[0].url)?;
         let b = Self::launch(&c.monitor, &link.url(), "https://brand.naver.com").await?;
@@ -166,11 +170,14 @@ impl Browser {
                 .set_page_load_timeout(Duration::from_secs_f64(m.api_timeout_seconds + 15.))
                 .await?;
             b.driver.goto(page).await?;
-            // Stop network event collection before polling. This does not disable traffic.
-            let devtools =
-                thirtyfour::extensions::cdp::ChromeDevTools::new(b.driver.handle.clone());
-            devtools.execute_cdp("Network.disable").await?;
-            wait(m.session_setup_wait_seconds, m.session_setup_wait_seconds).await;
+            if !m.page_options {
+                let devtools =
+                    thirtyfour::extensions::cdp::ChromeDevTools::new(b.driver.handle.clone());
+                devtools.execute_cdp("Network.disable").await?;
+            }
+            if page != "about:blank" {
+                wait(m.session_setup_wait_seconds, m.session_setup_wait_seconds).await;
+            }
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -181,7 +188,11 @@ impl Browser {
         Ok(b)
     }
 
-    pub async fn discover(m: &Monitor, link: &Link, db: &State) -> Result<(String, String, Stock)> {
+    pub async fn discover(
+        m: &Monitor,
+        link: &Link,
+        db: &State,
+    ) -> Result<(String, String, Snapshot)> {
         ensure!(
             db.blocked("stock").await? <= now(),
             "현재 조회 제한 중입니다. 잠시 후 다시 시도하세요."
@@ -214,12 +225,16 @@ impl Browser {
                 m.cooldown_seconds
             };
             let document = value["document"] == true;
-            let retry = if document {
-                let url = format!("{}/{}/products/{}", self.origin, link.slug, link.id);
-                navigation::retry_delay(&self.driver, &url, status).await
+            let url = if document {
+                self.page_url(link)
             } else {
-                None
+                format!(
+                    "{}{}",
+                    self.origin,
+                    value["blockedPath"].as_str().unwrap_or_default()
+                )
             };
+            let retry = navigation::retry_delay(&self.driver, &url, status, document).await;
             Pace::load(db)
                 .await?
                 .pause(
@@ -233,6 +248,10 @@ impl Browser {
                 warn!(status, retry_ms=?retry, "상품 상세 페이지 접근 제한");
                 return Err(PageDenied(status).into());
             }
+            ensure!(
+                !m.page_options,
+                "상품 정보 응답이 제한됐습니다(HTTP {status}). 자동 조회를 중단했습니다."
+            );
             return Ok(None);
         }
         ensure!(
@@ -247,7 +266,7 @@ impl Browser {
         m: &Monitor,
         link: &Link,
         db: &State,
-    ) -> Result<(String, String, Stock)> {
+    ) -> Result<(String, String, Snapshot)> {
         let value = self
             .page_info(m, link, db)
             .await?
@@ -267,6 +286,11 @@ impl Browser {
             title.chars().take(512).collect()
         };
         let p = link.product(channel, &name)?;
+        if m.page_options {
+            let snapshot=self.read_options(link,channel).await
+                .context("페이지의 상품·옵션 데이터를 확인할 수 없습니다. 판매 상태와 접근 권한을 확인하세요.")?;
+            return Ok((channel.into(), name, snapshot));
+        }
         // Confirm the endpoint and establish the initial state before subscribing.
         let reply = self.fetch(&[&p], m).await?.remove(0);
         if let Some(delay) = reply.cooldown(m) {
@@ -280,7 +304,68 @@ impl Browser {
             reply.stock() != Stock::Unknown,
             "현재 이 상품의 재고 응답을 확인할 수 없습니다. 잠시 후 다시 시도하세요."
         );
-        Ok((channel.into(), name, reply.stock()))
+        Ok((channel.into(), name, reply.stock().into()))
+    }
+
+    fn page_url(&self, link: &Link) -> String {
+        format!("{}/{}/products/{}", self.origin, link.slug, link.id)
+    }
+
+    async fn read_options(&self, link: &Link, channel: &str) -> Option<Snapshot> {
+        let endpoint = format!(
+            "{}/n/v2/channels/{}/products/{}",
+            self.origin, channel, link.id
+        );
+        navigation::product(&self.driver, &self.page_url(link), &endpoint, &link.id).await
+    }
+
+    async fn page_cycle(&self, c: &Config, db: &State, wakes: &[Notify; 2]) -> Result<Summary> {
+        let m = &c.monitor;
+        let mut summary = Summary::default();
+        let channels = channels(c);
+        for (index, p) in c.products.iter().enumerate() {
+            if index > 0 {
+                wait(
+                    m.between_products_min_seconds,
+                    m.between_products_max_seconds,
+                )
+                .await;
+            }
+            if db.blocked("stock").await? > now() {
+                summary.paused = true;
+                break;
+            }
+            let link = Link::parse(&p.url)?;
+            let (channel, _) = p.key.split_once('/').context("상품 식별자 오류")?;
+            self.driver.goto(self.page_url(&link)).await?;
+            wait(m.session_setup_wait_seconds, m.session_setup_wait_seconds).await;
+            let Some(info) = self.page_info(m, &link, db).await? else {
+                summary.paused = true;
+                break;
+            };
+            let observation = if info["channel"] == channel {
+                self.read_options(&link, channel).await
+            } else {
+                navigation::discard(&self.driver).await;
+                None
+            };
+            let observation = observation.unwrap_or_else(|| Stock::Unknown.into());
+            if observation.stock != Stock::Unknown {
+                summary.confirmed += 1;
+                info!(product=%p.key,variants=observation.variants.len(),"페이지 재고 확인");
+            } else {
+                warn!(product=%p.key,"상품 페이지에서 재고를 확인할 수 없습니다");
+            }
+            if db
+                .record_snapshot(p, &observation, m.notify_initial_in_stock, &channels, now())
+                .await?
+            {
+                for wake in wakes {
+                    wake.notify_one();
+                }
+            }
+        }
+        Ok(summary)
     }
 
     pub async fn close(mut self) {
@@ -310,6 +395,9 @@ impl Browser {
 
     pub async fn cycle(&self, c: &Config, db: &State, wakes: &[Notify; 2]) -> Result<Summary> {
         let m = &c.monitor;
+        if m.page_options {
+            return self.page_cycle(c, db, wakes).await;
+        }
         let channels = channels(c);
         let mut summary = Summary::default();
         if db.blocked("stock").await? > now() {
@@ -464,8 +552,14 @@ mod tests {
                 ))?;
                 let result = b.inspect(&c.monitor, &link, &db).await;
                 match i {
-                    1 => assert_eq!(result?, ("A".into(), "테스트 상품".into(), Stock::In)),
-                    2 => assert_eq!(result?, ("B".into(), "테스트 상품".into(), Stock::Out)),
+                    1 => assert_eq!(
+                        result?,
+                        ("A".into(), "테스트 상품".into(), Stock::In.into())
+                    ),
+                    2 => assert_eq!(
+                        result?,
+                        ("B".into(), "테스트 상품".into(), Stock::Out.into())
+                    ),
                     3 | 4 => assert!(result.is_err()),
                     _ => {
                         assert!(result.is_err());
@@ -626,6 +720,7 @@ mod tests {
     fn session_limits() {
         let m = Monitor::default();
         for (status, retry, delay) in [
+            (419, "", Some(900000)),
             (403, "", Some(900000)),
             (401, "2", Some(900000)),
             (429, "2", Some(1800000)),

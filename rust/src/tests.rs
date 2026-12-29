@@ -45,6 +45,12 @@ fn multi_store_identity_and_urls() -> Result<()> {
     assert_eq!(c.products[0].key, "A/123");
     assert_eq!(c.products[1].key, "B/123");
     assert_eq!(c.monitor.concurrency, 3);
+    assert!(!c.monitor.page_options);
+    assert!(
+        config(&format!("{MULTI}monitor: {{page_options: true}}"))?
+            .monitor
+            .page_options
+    );
     assert!(config(&MULTI.replace("channel_id: B", "channel_id: A")).is_err());
     for bad in [
         "brand.naver.com.evil",

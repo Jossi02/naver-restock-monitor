@@ -1,7 +1,8 @@
 // Runs only in the temporary Chrome session, never inside the Tauri webview.
 const [origin, slug, id] = arguments;
 const status = performance.getEntriesByType("navigation")[0]?.responseStatus;
-if (location.origin === origin && [401, 403, 429].includes(status)) {
+const denied = [401, 403, 419, 429, 503];
+if (location.origin === origin && denied.includes(status)) {
     return {blocked: status, document: true};
 }
 const here = location.pathname.replace(/\/+$/, "");
@@ -10,18 +11,19 @@ if (location.origin !== origin || here !== "/" + slug + "/products/" + id) {
 }
 const channels = new Set();
 const resources = performance.getEntriesByType("resource");
-let blocked;
+let blocked, blockedPath;
 for (const resource of resources) {
     const url = new URL(resource.name, location.href);
     if (url.origin !== origin) continue;
     const match = /^\/n\/v2\/channels\/([a-zA-Z0-9_-]+)\/products\/(\d+)\/?$/.exec(url.pathname);
     if (!match || match[2] !== id) continue;
-    if (blocked !== 429 && [401, 403, 429].includes(resource.responseStatus)) {
+    if (blocked !== 429 && denied.includes(resource.responseStatus)) {
         blocked = resource.responseStatus;
+        blockedPath = url.pathname;
     }
     if (!resource.responseStatus || resource.responseStatus === 200) channels.add(match[1]);
 }
-if ([401,403,429].includes(blocked)) return {blocked};
+if (denied.includes(blocked)) return {blocked, blockedPath};
 let title = document.querySelector('meta[property="og:title"]')?.content || "";
 // Server-rendered pages need not have requested the product again. Accept only
 // metadata attached to this product, never identifiers on recommended items.

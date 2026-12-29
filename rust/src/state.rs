@@ -1,4 +1,5 @@
 use crate::config::Product;
+use crate::options::{Snapshot, Variant};
 use anyhow::{Context, Result};
 use sqlx::{
     SqlitePool,
@@ -70,6 +71,9 @@ impl State {
         sqlx::raw_sql("
           CREATE TABLE IF NOT EXISTS stock (
             product TEXT PRIMARY KEY, confirmed INTEGER, observed INTEGER, checked_ms INTEGER NOT NULL);
+          CREATE TABLE IF NOT EXISTS option_stock(
+            product TEXT PRIMARY KEY REFERENCES stock(product) ON DELETE CASCADE,
+            variants TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS pending (
             id INTEGER PRIMARY KEY AUTOINCREMENT, product TEXT NOT NULL, channel TEXT NOT NULL,
             name TEXT NOT NULL, url TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL,
@@ -87,7 +91,7 @@ impl State {
     pub async fn retain(&self, products: &[Product], channels: &[&str]) -> Result<()> {
         let keys: Vec<_> = products.iter().map(|p| &p.key).collect();
         sqlx::query(
-            "DELETE FROM pending WHERE product NOT IN (SELECT value FROM json_each(?))
+            "DELETE FROM pending WHERE substr(product,1,instr(product||'#','#')-1) NOT IN (SELECT value FROM json_each(?))
                        OR channel NOT IN (SELECT value FROM json_each(?))",
         )
         .bind(serde_json::to_string(&keys)?)
@@ -107,6 +111,23 @@ impl State {
         )
     }
 
+    pub async fn clear_options(&self) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        Self::clear_options_in(&mut tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn clear_options_in(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+        sqlx::query("DELETE FROM option_stock")
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("DELETE FROM pending WHERE instr(product,'#')>0")
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
     pub async fn pause(&self, scope: &str, until: i64) -> Result<()> {
         sqlx::query("INSERT INTO pause VALUES(?,?) ON CONFLICT(scope) DO UPDATE SET until_ms=max(until_ms,excluded.until_ms)")
             .bind(scope).bind(until).execute(&self.pool).await?;
@@ -122,6 +143,19 @@ impl State {
         channels: &[&str],
         at: i64,
     ) -> Result<bool> {
+        self.record_snapshot(p, &stock.into(), initial, channels, at)
+            .await
+    }
+
+    pub async fn record_snapshot(
+        &self,
+        p: &Product,
+        snapshot: &Snapshot,
+        initial: bool,
+        channels: &[&str],
+        at: i64,
+    ) -> Result<bool> {
+        let stock = snapshot.stock;
         let mut tx = self.pool.begin().await?;
         let before =
             sqlx::query_scalar::<_, Option<bool>>("SELECT confirmed FROM stock WHERE product=?")
@@ -137,23 +171,73 @@ impl State {
         sqlx::query("INSERT INTO stock VALUES(?,?,?,?) ON CONFLICT(product) DO UPDATE SET
               confirmed=excluded.confirmed, observed=excluded.observed, checked_ms=excluded.checked_ms")
             .bind(&p.key).bind(observed.or(before)).bind(observed).bind(at).execute(&mut *tx).await?;
-        if stock == Stock::Out {
-            // Do not send a delayed restock alert after a confirmed sell-out.
-            sqlx::query("DELETE FROM pending WHERE product=?")
+        if stock == Stock::Unknown {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        let mut alerts = vec![];
+        let variants = &snapshot.variants;
+        if variants.is_empty() {
+            sqlx::query("DELETE FROM option_stock WHERE product=?")
                 .bind(&p.key)
                 .execute(&mut *tx)
                 .await?;
+            sqlx::query("DELETE FROM pending WHERE instr(product,?||'#')=1")
+                .bind(&p.key)
+                .execute(&mut *tx)
+                .await?;
+            if stock == Stock::Out {
+                sqlx::query("DELETE FROM pending WHERE product=?")
+                    .bind(&p.key)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if transition(before, stock, initial) {
+                alerts.push((p.key.clone(), p.name.clone()));
+            }
+        } else {
+            let old: Option<String> =
+                sqlx::query_scalar("SELECT variants FROM option_stock WHERE product=?")
+                    .bind(&p.key)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let previous: Vec<Variant> = serde_json::from_str(old.as_deref().unwrap_or("[]"))?;
+            let by_id: std::collections::HashMap<_, _> =
+                previous.iter().map(|v| (&v.id, v)).collect();
+            let mut keep = vec![];
+            for v in variants.iter().filter(|v| v.available) {
+                let key = format!("{}#{}", p.key, v.id);
+                // A new or relabelled option establishes a baseline. Never infer a restock.
+                if let Some(last) = by_id.get(&v.id).filter(|last| last.label == v.label) {
+                    keep.push(key.clone());
+                    if !last.available {
+                        alerts.push((key, format!("{} · {}", p.name, v.label)));
+                    }
+                }
+            }
+            // Cancel stale jobs on removal or sell-out, without cancelling siblings.
+            sqlx::query(
+                "DELETE FROM pending WHERE product=? OR (instr(product,?||'#')=1
+                  AND product NOT IN (SELECT value FROM json_each(?)))",
+            )
+            .bind(&p.key)
+            .bind(&p.key)
+            .bind(serde_json::to_string(&keep)?)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("INSERT INTO option_stock VALUES(?,?) ON CONFLICT(product)
+                         DO UPDATE SET variants=excluded.variants WHERE variants<>excluded.variants")
+                .bind(&p.key).bind(serde_json::to_string(variants)?).execute(&mut *tx).await?;
         }
-        let send = transition(before, stock, initial);
-        if send {
+        for (key, name) in &alerts {
             for channel in channels {
                 // A fresh row ID makes completion of an older HTTP call harmless.
                 sqlx::query("INSERT OR REPLACE INTO pending(product,channel,name,url,due) VALUES (?,?,?,?,?)")
-                  .bind(&p.key).bind(channel).bind(&p.name).bind(&p.url).bind(at).execute(&mut *tx).await?;
+                  .bind(key).bind(channel).bind(name).bind(&p.url).bind(at).execute(&mut *tx).await?;
             }
         }
         tx.commit().await?;
-        Ok(send)
+        Ok(!alerts.is_empty())
     }
 
     pub async fn next(&self, channel: &str) -> Result<Option<Job>> {
