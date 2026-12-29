@@ -3,6 +3,7 @@
 use restock_v2::{
     catalog::{Catalog, Row, Settings},
     engine,
+    options::AlertSelection,
 };
 use serde::Serialize;
 use std::{
@@ -109,6 +110,19 @@ async fn remove_product(key: String, app: State<'_, Arc<Desktop>>) -> Reply<()> 
 }
 
 #[tauri::command]
+async fn set_variant_alerts(
+    key: String,
+    selected: Option<AlertSelection>,
+    app: State<'_, Arc<Desktop>>,
+) -> Reply<()> {
+    let _guard = app.reserve()?;
+    app.catalog
+        .set_variant_alerts(&key, selected)
+        .await
+        .map_err(message)
+}
+
+#[tauri::command]
 async fn configure(settings: Settings, app: State<'_, Arc<Desktop>>) -> Reply<()> {
     let _guard = app.reserve()?;
     app.catalog.configure(settings).await.map_err(message)
@@ -203,6 +217,7 @@ fn main() {
             snapshot,
             add_product,
             remove_product,
+            set_variant_alerts,
             configure,
             start,
             stop

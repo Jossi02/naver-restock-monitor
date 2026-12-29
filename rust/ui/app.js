@@ -56,12 +56,38 @@ function showLog(open) {
 $("watch").onclick = () => showLog(false);
 $("log").onclick = () => showLog(true);
 let variantKey;
+const selection = new Map();
+function updateSelection() {
+  const custom = $("selectedAlerts").checked;
+  $("selectionCount").textContent = custom ? selection.size+"개 선택" : "모든 옵션 알림";
+  $("saveVariants").disabled = !!(pending || data.phase || (custom && !selection.size));
+}
 function renderVariants() {
   const row = data.rows.find(item => item.key === variantKey);
   if (!row) return $("variants").close();
+  const locked = !!(pending || data.phase);
+  const custom = $("selectedAlerts").checked;
+  const current = new Map(row.variants.map(v => [v.id,v.label]));
+  const missing = Object.entries(row.selected || {}).filter(([id,label]) => current.get(id) !== label);
+  // A refresh while the monitor is active can replace or remove options.
+  if (!$("variants").open || data.phase || ($("alertScope").disabled && !locked)) {
+    selection.clear();
+    for (const [id,label] of current) {
+      if (row.selected?.[id] === label) selection.set(id,label);
+    }
+  }
+  $("alertScope").disabled = locked;
+  $("selectedAlerts").disabled = !row.variants.length;
+  $("closeVariants").disabled = pending === "set_variant_alerts";
   $("variantName").textContent = row.name;
-  const term = $("variantQuery").value.trim().toLowerCase();
-  const items = row.variants.filter(v => v.label.toLowerCase().includes(term));
+  $("variantHint").textContent = data.phase ? "알림 범위를 변경하려면 조회를 중지하세요." :
+    !data.settings.page_options ? (custom ? "옵션 알림이 일시 중지됐습니다. 설정에서 옵션별 재고 확인을 켜세요." : "저장하면 상품 전체가 재입고될 때 알립니다.") :
+    !custom ? "새로 추가되는 옵션을 포함해 모든 옵션의 재입고를 알립니다." :
+    missing.length ? "확인되지 않은 선택 항목 "+missing.map(([,label]) => label).join(", ")+". 다시 저장하면 체크한 옵션만 남습니다." :
+    "알림을 받을 색상과 사이즈를 선택하세요. 여러 개를 고를 수 있습니다.";
+  const terms = $("variantQuery").value.trim().toLowerCase().split(/\s+/);
+  const items = row.variants.filter(v => terms.every(t => v.label.toLowerCase().includes(t)));
+  $("variantQuery").disabled = !row.variants.length;
   const available = items.filter(v => v.available).length;
   $("variantCount").textContent = row.variants.length
     ? "조회 결과 "+items.length+"개  ·  판매 중 "+available+"개  ·  품절 "+(items.length-available)+"개"
@@ -69,11 +95,35 @@ function renderVariants() {
   $("variantList").replaceChildren(...items.map(v => {
     const li = el("li");
     const stock = availability(v);
-    li.append(el("strong",v.label),el("span",states[stock],"stock "+stock));
+    const label = el("label");
+    if (custom) {
+      const box = Object.assign(el("input"), {
+        type:"checkbox", value:v.id, checked:selection.get(v.id) === v.label, disabled:locked
+      });
+      box.onchange = () => {
+        if (box.checked) selection.set(v.id, v.label);
+        else selection.delete(v.id);
+        updateSelection();
+      };
+      label.append(box);
+    }
+    label.append(el("strong",v.label),el("span",states[stock],"stock "+stock));
+    li.append(label);
     return li;
   }));
+  updateSelection();
 }
 $("variantQuery").oninput = renderVariants;
+$("alertScope").onchange = renderVariants;
+$("closeVariants").onclick = () => $("variants").close();
+$("saveVariants").onclick = () => {
+  const selected = $("selectedAlerts").checked ? Object.fromEntries(selection) : null;
+  $("variantError").textContent="";
+  act("set_variant_alerts",{key:variantKey,selected},() => {
+    $("variants").close();
+    toast(selected ? selection.size+"개 옵션의 재입고 알림을 설정했습니다." : "모든 옵션의 재입고 알림을 설정했습니다.");
+  });
+};
 function renderRows() {
   if (!data) return;
   const counts = {all:data.rows.length, yes:0, no:0, unknown:0};
@@ -92,11 +142,18 @@ function renderRows() {
     name.title = row.name;
     const link = new URL(row.url);
     detail.append(name,el("small",link.pathname.split("/")[1]+" · "+row.key.split("/")[1]));
-    if (variants.length) {
+    if (variants.length || row.selected) {
       const count = variants.filter(v => v.available).length;
-      const button = el("button","옵션 "+count+" / "+variants.length+"개 판매 중 ›","variantButton");
+      const summary = variants.length ? "옵션 "+count+" / "+variants.length+"개 판매 중" : "옵션 미확인";
+      const scope = row.selected
+        ? (data.settings.page_options ? Object.keys(row.selected).length+"개 알림" : "알림 일시 중지")
+        : "전체 알림";
+      const button = el("button",summary+" · "+scope+" ›","variantButton");
       button.onclick = () => {
         variantKey=row.key;
+        $("allAlerts").checked = !row.selected;
+        $("selectedAlerts").checked = !!row.selected;
+        $("variantError").textContent="";
         $("variantQuery").value = match ? "" : term;
         renderVariants();
         $("variants").showModal();
@@ -193,6 +250,7 @@ async function act(cmd,args,done) {
   try { const value=await invoke(cmd,args); if (done) done(value); }
   catch (e) {
     if (cmd === "configure") $("settingError").textContent=String(e);
+    else if (cmd === "set_variant_alerts") $("variantError").textContent=String(e);
     else error={cmd,message:String(e)};
   } finally {
     pending="";
