@@ -1,5 +1,6 @@
 .git
 .github
+cloud
 .venv
 .venv-*
 work

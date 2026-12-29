@@ -1,0 +1,42 @@
+name: Invite-only dashboard
+on:
+  pull_request:
+    paths: ["cloud/**", ".github/workflows/cloud.yml"]
+  push:
+    branches: [main]
+    paths: ["cloud/**", ".github/workflows/cloud.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: cloud
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: cloud/package-lock.json
+      - name: Prepare Rust and the matching wasm-bindgen CLI
+        run: |
+          rustup target add wasm32-unknown-unknown
+          archive=wasm-bindgen-0.2.131-x86_64-unknown-linux-musl
+          curl --retry 3 -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.131/$archive.tar.gz" -o "$RUNNER_TEMP/bindgen.tar.gz"
+          echo "98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862  $RUNNER_TEMP/bindgen.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/bindgen.tar.gz" -C "$RUNNER_TEMP" "$archive/wasm-bindgen"
+          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
+      - run: npm ci
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo test --locked
+      - run: npx wrangler d1 migrations apply restock-notes --local
+      - run: npm test

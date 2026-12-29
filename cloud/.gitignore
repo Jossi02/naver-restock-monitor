@@ -1,0 +1,10 @@
+/target/
+/pkg/
+/node_modules/
+/.wrangler/
+.dev.vars*
+.env*
+!.dev.vars.example
+*.log
+wrangler.local.*
+!Cargo.lock

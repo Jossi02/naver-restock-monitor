@@ -1,0 +1,9 @@
+{
+  "name": "다시입고 · 재고 알림",
+  "short_name": "다시입고",
+  "start_url": "/",
+  "display": "standalone",
+  "theme_color": "#0b564b",
+  "background_color": "#f4f7f6",
+  "icons": [{ "src": "/mark.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

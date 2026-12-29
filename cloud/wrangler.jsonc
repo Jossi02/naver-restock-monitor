@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "restock-notes",
+  "main": "worker.js",
+  "compatibility_date": "2026-06-01",
+  "preview_urls": false,
+  "build": { "command": "node build.mjs", "watch_dir": ["src"] },
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": true },
+  "triggers": { "crons": ["* * * * *"] },
+  "ratelimits": [
+    { "name": "LIMIT", "namespace_id": "728451", "simple": { "limit": 60, "period": 60 } }
+  ],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "restock-notes", "database_id": "00000000-0000-0000-0000-000000000000" }
+  ]
+}
