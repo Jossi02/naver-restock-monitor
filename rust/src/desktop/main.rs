@@ -54,6 +54,7 @@ struct Snapshot {
     phase: Option<&'static str>,
     issue: Option<String>,
     paused_until: i64,
+    effective: usize,
 }
 
 fn message(e: anyhow::Error) -> String {
@@ -72,6 +73,10 @@ async fn snapshot(app: State<'_, Arc<Desktop>>) -> Reply<Snapshot> {
     let rows = c.list().await.map_err(message)?;
     let history = c.history().await.map_err(message)?;
     let settings = c.settings().await.map_err(message)?;
+    let effective = restock_v2::throttle::Pace::load(&c.db)
+        .await
+        .map_err(message)?
+        .limit(settings.concurrency);
     let paused_until = c.db.blocked("stock").await.map_err(message)?;
     let s = app.session.lock().unwrap();
     Ok(Snapshot {
@@ -79,6 +84,7 @@ async fn snapshot(app: State<'_, Arc<Desktop>>) -> Reply<Snapshot> {
         history,
         settings,
         paused_until,
+        effective,
         phase: s.phase,
         issue: s.issue.clone(),
     })

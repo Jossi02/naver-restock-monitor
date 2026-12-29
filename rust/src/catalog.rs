@@ -204,9 +204,12 @@ mod tests {
         let c = Catalog::open(&path).await?;
         assert!(c.monitor().await.is_err());
         let mut s = c.settings().await?;
-        s.concurrency = 5;
+        s.concurrency = 21;
         assert!(c.configure(s).await.is_err());
-        s.concurrency = 2;
+        s.concurrency = 10;
+        c.configure(s).await?;
+        assert_eq!(c.settings().await?.concurrency, 10);
+        s.concurrency = 20;
         c.configure(s).await?;
         let link = Link::parse("https://m.brand.naver.com/example/products/123?ref=1")?;
         c.insert(&link, "A", "이름", Stock::Out).await?;
@@ -224,7 +227,7 @@ mod tests {
         .await?;
         assert!(stopped.load(std::sync::atomic::Ordering::Relaxed));
         let p = &config.products[0];
-        assert_eq!(config.monitor.concurrency, 2);
+        assert_eq!(config.monitor.concurrency, 20);
         assert_eq!(p.url, "https://brand.naver.com/example/products/123");
         assert!(
             c.db.record(
@@ -246,7 +249,7 @@ mod tests {
         let c = Catalog::open(&path).await?;
         assert_eq!(c.list().await?[0].available, Some(true));
         assert_eq!(c.history().await?.len(), 1);
-        assert_eq!(c.settings().await?.concurrency, 2);
+        assert_eq!(c.settings().await?.concurrency, 20);
         assert_eq!(c.db.next("desktop").await?.unwrap().name, "이름");
         c.remove(&p.key).await?;
         assert!(c.list().await?.is_empty());

@@ -75,6 +75,9 @@ impl State {
             name TEXT NOT NULL, url TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL,
             UNIQUE(product,channel));
           CREATE INDEX IF NOT EXISTS due_jobs ON pending(channel,due);
+          CREATE TABLE IF NOT EXISTS stock_pace (
+            id INTEGER PRIMARY KEY CHECK(id=1), reduced INTEGER CHECK(reduced BETWEEN 1 AND 20),
+            healthy INTEGER NOT NULL, next_product TEXT);
           CREATE TABLE IF NOT EXISTS pause (scope TEXT PRIMARY KEY, until_ms INTEGER NOT NULL);
         ").execute(&pool).await?;
         Ok(Self { pool, _lock: lock })

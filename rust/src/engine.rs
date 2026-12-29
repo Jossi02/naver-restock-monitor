@@ -33,13 +33,17 @@ async fn poll(
             continue;
         }
         if session.is_none() {
-            match Browser::start(c).await {
-                Ok(b) => {
+            match Browser::start(c, db).await {
+                Ok(None) => continue,
+                Ok(Some(b)) => {
                     *session = Some(b);
                     cycles = 0;
                 }
-                Err(e) if once || c.desktop => return Err(e),
                 Err(e) => {
+                    crate::throttle::Pace::load(db).await?.interrupt(db).await?;
+                    if once || c.desktop || e.is::<sqlx::Error>() {
+                        return Err(e);
+                    }
                     warn!(error=%e,"브라우저 초기화 실패");
                     db.pause("stock", now() + ms(m.cooldown_seconds)).await?;
                     continue;

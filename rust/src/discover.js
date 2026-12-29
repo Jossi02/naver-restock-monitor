@@ -13,7 +13,9 @@ for (const resource of resources) {
     if (url.origin !== origin) continue;
     const match = /^\/n\/v2\/channels\/([a-zA-Z0-9_-]+)\/products\/(\d+)\/?$/.exec(url.pathname);
     if (!match || match[2] !== id) continue;
-    if ([401, 403, 429].includes(resource.responseStatus)) blocked = resource.responseStatus;
+    if (blocked !== 429 && [401, 403, 429].includes(resource.responseStatus)) {
+        blocked = resource.responseStatus;
+    }
     if (!resource.responseStatus || resource.responseStatus === 200) channels.add(match[1]);
 }
 if ([401,403,429].includes(blocked)) return {blocked};

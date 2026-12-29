@@ -6,3 +6,4 @@ pub mod notify;
 pub mod state;
 #[cfg(test)]
 mod tests;
+pub mod throttle;

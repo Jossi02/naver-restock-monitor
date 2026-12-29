@@ -24,7 +24,7 @@ function el(tag, text, cls) {
   if (cls) node.className = cls;
   return node;
 }
-for (const n of [1,2,3,4]) {
+for (const n of [1,2,3,4,10,20]) {
   const label = el("label");
   const radio = Object.assign(el("input"), {type:"radio",name:"concurrency",value:n});
   label.append(radio,el("span",n+"개"));
@@ -111,8 +111,12 @@ function draw() {
   status.textContent = paused ? "조회 대기" : adding ? "등록 중" : labels[phase] || "중지됨";
   status.className = "badge" + (paused ? " paused" : (phase || adding) ? " on" : "");
   const providers = ["PC",settings.discord && "Discord",settings.telegram && "Telegram"].filter(Boolean);
-  $("summary").textContent = paused ? stamp(until)+" 이후 다시 조회할 수 있습니다." :
-    settings.concurrency+"개씩 조회  ·  5~10분 간격  ·  "+providers.join(", ")+" 알림";
+  const limit = data.effective < settings.concurrency
+    ? "자동 조절 "+data.effective+"개 / 상한 "+settings.concurrency+"개"
+    : "최대 "+settings.concurrency+"개씩 조회";
+  $("summary").textContent = limit+"  ·  "+(paused
+    ? stamp(until)+" 이후 조회 가능"
+    : "5~10분 간격  ·  "+providers.join(", ")+" 알림");
   $("url").disabled = $("add").disabled = locked || paused;
   $("preferences").disabled = locked;
   $("once").disabled = locked || !rows.length || paused;

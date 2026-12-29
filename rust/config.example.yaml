@@ -14,7 +14,7 @@ stores:
         url: "https://m.brand.naver.com/second-store/products/2234567890"
 
 monitor:
-  # 모든 스토어를 합친 동시 조회 수입니다. 1은 순차 조회입니다.
+  # 모든 스토어를 합친 동시 조회 상한입니다(1~20). 429를 받으면 자동으로 낮춥니다.
   concurrency: 3
   interval_min_seconds: 300
   interval_max_seconds: 600

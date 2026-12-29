@@ -63,7 +63,11 @@ fn limits_and_v1_yaml() -> Result<()> {
     let base = include_str!("../../config.example.yaml");
     let c = config(base)?;
     assert!(c.database.ends_with("var/state.json.rust.sqlite"));
-    for n in [0, 5] {
+    for n in [1, 4, 10, 20] {
+        let c = config(&format!("{MULTI}monitor: {{concurrency: {n}}}"))?;
+        assert_eq!(c.monitor.concurrency, n);
+    }
+    for n in [0, 21] {
         assert!(config(&format!("{MULTI}monitor: {{concurrency: {n}}}")).is_err());
     }
     assert!(config(&format!("{MULTI}monitor: {{interval_min_seconds: 19}}")).is_err());

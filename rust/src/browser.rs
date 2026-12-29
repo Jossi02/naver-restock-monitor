@@ -2,6 +2,7 @@ use crate::{
     config::{Config, Link, Monitor, Product},
     notify::{backoff, channels, retry_ms},
     state::{State, Stock, ms, now},
+    throttle::Pace,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -46,6 +47,7 @@ impl Reply {
         let floor = match self.status {
             401 | 403 => m.cooldown_seconds,
             429 => m.rate_limit_cooldown_seconds,
+            503 => return self.retry.as_deref().and_then(retry_ms).filter(|n| *n > 0),
             _ => return None,
         };
         Some(ms(floor).max(self.retry.as_deref().and_then(retry_ms).unwrap_or(0)))
@@ -63,8 +65,16 @@ pub async fn wait(min: f64, max: f64) {
 }
 
 impl Browser {
-    pub async fn start(c: &Config) -> Result<Self> {
-        Self::launch(&c.monitor, &c.products[0].url, "https://brand.naver.com").await
+    pub async fn start(c: &Config, db: &State) -> Result<Option<Self>> {
+        let link = Link::parse(&c.products[0].url)?;
+        let b = Self::launch(&c.monitor, &link.url(), "https://brand.naver.com").await?;
+        match b.page_info(&c.monitor, &link, db).await {
+            Ok(Some(_)) => Ok(Some(b)),
+            other => {
+                b.close().await;
+                other.map(|_| None)
+            }
+        }
     }
     async fn launch(m: &Monitor, page: &str, origin: &str) -> Result<Self> {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
@@ -96,6 +106,12 @@ impl Browser {
         .await
         .context("ChromeDriver 시작 시간 초과")??;
         let mut caps = DesiredCapabilities::chrome();
+        #[cfg(test)]
+        if origin.starts_with("https://127.0.0.1:") {
+            // Only trust this run's ephemeral loopback certificate in the test profile.
+            let pin = std::env::var("RESTOCK_TEST_PIN")?;
+            caps.add_arg(&format!("--ignore-certificate-errors-spki-list={pin}"))?;
+        }
         if m.headless {
             caps.add_arg("--headless=new")?
         }
@@ -153,12 +169,7 @@ impl Browser {
         result
     }
 
-    async fn inspect(
-        &self,
-        m: &Monitor,
-        link: &Link,
-        db: &State,
-    ) -> Result<(String, String, Stock)> {
+    async fn page_info(&self, m: &Monitor, link: &Link, db: &State) -> Result<Option<Value>> {
         let value: Value = self
             .driver
             .execute(
@@ -173,9 +184,25 @@ impl Browser {
             } else {
                 m.cooldown_seconds
             };
-            db.pause("stock", now() + ms(delay)).await?;
-            anyhow::bail!("스토어가 조회를 제한했습니다. 대기 시간이 지난 뒤 다시 시도하세요.");
+            Pace::load(db)
+                .await?
+                .pause(db, m.concurrency, status == 429, ms(delay))
+                .await?;
+            return Ok(None);
         }
+        Ok(Some(value))
+    }
+
+    async fn inspect(
+        &self,
+        m: &Monitor,
+        link: &Link,
+        db: &State,
+    ) -> Result<(String, String, Stock)> {
+        let value = self
+            .page_info(m, link, db)
+            .await?
+            .context("스토어가 조회를 제한했습니다. 대기 시간이 지난 뒤 다시 시도하세요.")?;
         let channel = value["channel"].as_str().context(
             "이 상품의 스토어 채널을 확인할 수 없습니다. 공개된 상품 상세 주소인지 확인하세요.",
         )?;
@@ -194,7 +221,10 @@ impl Browser {
         // Confirm the endpoint and establish the initial state before subscribing.
         let reply = self.fetch(&[&p], m).await?.remove(0);
         if let Some(delay) = reply.cooldown(m) {
-            db.pause("stock", now().saturating_add(delay)).await?;
+            Pace::load(db)
+                .await?
+                .pause(db, m.concurrency, reply.status == 429, delay)
+                .await?;
             anyhow::bail!("스토어가 조회를 제한했습니다. 대기 시간이 지난 뒤 다시 시도하세요.");
         }
         ensure!(
@@ -233,7 +263,22 @@ impl Browser {
         let m = &c.monitor;
         let channels = channels(c);
         let mut summary = Summary::default();
-        for (index, batch) in c.products.chunks(m.concurrency).enumerate() {
+        if db.blocked("stock").await? > now() {
+            summary.paused = true;
+            return Ok(summary);
+        }
+        let mut pace = Pace::load(db).await?;
+        let limit = pace.limit(m.concurrency);
+        info!(effective = limit, ceiling = m.concurrency, "동시 조회 상한");
+        // After an interrupted cycle, give the untouched tail its turn first.
+        let mut ordered: Vec<_> = c.products.iter().collect();
+        if let Some(key) = &pace.next
+            && let Some(offset) = ordered.iter().position(|p| &p.key == key)
+        {
+            ordered.rotate_left(offset);
+        }
+        let mut clean = true;
+        for (index, batch) in ordered.chunks(limit).enumerate() {
             if index != 0 {
                 wait(
                     m.between_products_min_seconds,
@@ -241,16 +286,21 @@ impl Browser {
                 )
                 .await;
             }
-            let mut items: Vec<_> = batch.iter().collect();
+            let mut items = batch.to_vec();
             for attempt in 1..=m.api_max_attempts {
-                let replies = self.fetch(&items, m).await?;
+                let replies = match self.fetch(&items, m).await {
+                    Ok(replies) => replies,
+                    Err(e) => {
+                        pace.interrupt(db).await?;
+                        return Err(e);
+                    }
+                };
                 if let Some(delay) = replies.iter().filter_map(|r| r.cooldown(m)).max() {
-                    db.pause("stock", now().saturating_add(delay)).await?;
+                    let throttled = replies.iter().any(|r| r.status == 429);
+                    let next_index = ((index + 1) * limit).min(ordered.len()) % ordered.len();
+                    pace.next = Some(ordered[next_index].key.clone());
+                    pace.pause(db, m.concurrency, throttled, delay).await?;
                     summary.paused = true;
-                    warn!(
-                        delay,
-                        "세션 접근 제한으로 다음 묶음과 재시도를 중단합니다 (ms)"
-                    );
                 }
                 let mut retry = vec![];
                 for (p, r) in items.into_iter().zip(replies) {
@@ -258,6 +308,7 @@ impl Browser {
                         && attempt < m.api_max_attempts
                         && (r.status == 0 || r.status >= 500)
                     {
+                        clean = false;
                         retry.push(p);
                         continue;
                     }
@@ -292,6 +343,12 @@ impl Browser {
                 .await;
             }
         }
+        pace.finish(
+            db,
+            m.concurrency,
+            clean && summary.confirmed == ordered.len() && ordered.len() >= limit,
+        )
+        .await?;
         Ok(summary)
     }
 }
@@ -304,13 +361,44 @@ mod tests {
     #[ignore = "run via bench/compare.py with a loopback server and ChromeDriver"]
     async fn local_benchmark() -> Result<()> {
         let port: u16 = std::env::var("RESTOCK_TEST_PORT")?.parse()?;
-        let origin = format!("http://127.0.0.1:{port}");
+        let scheme = if std::env::var("RESTOCK_TEST_PIN").is_ok_and(|s| !s.is_empty()) {
+            "https"
+        } else {
+            "http"
+        };
+        let origin = format!("{scheme}://127.0.0.1:{port}");
         let c = Config::load(std::path::Path::new(&std::env::var("RESTOCK_TEST_CONFIG")?))?;
         let tmp = tempfile::tempdir()?;
         let db = State::open(&tmp.path().join("fixture.sqlite")).await?;
         let wakes = Default::default();
         let b = Browser::launch(&c.monitor, &origin, &origin).await?;
         let mode = std::env::var("RESTOCK_TEST_MODE")?;
+        if mode == "adaptive" {
+            let path = tmp.path().join("fixture.sqlite");
+            let mut db = db;
+            for (expected, delay) in [(10, 7_200_000), (5, 3_600_000)] {
+                let start = now();
+                assert!(b.cycle(&c, &db, &wakes).await?.paused);
+                db.pool.close().await;
+                drop(db);
+                db = State::open(&path).await?;
+                assert!(db.blocked("stock").await? >= start + delay);
+                assert_eq!(Pace::load(&db).await?.limit(20), expected);
+                assert!(b.cycle(&c, &db, &wakes).await?.paused);
+                // Expire only the disposable test clock's deadline. The server verifies
+                // that the paused call above sent no traffic.
+                sqlx::query("UPDATE pause SET until_ms=0 WHERE scope='stock'")
+                    .execute(&db.pool)
+                    .await?;
+            }
+            for expected in [5, 5, 6] {
+                assert_eq!(b.cycle(&c, &db, &wakes).await?.confirmed, c.products.len());
+                assert_eq!(Pace::load(&db).await?.limit(20), expected);
+            }
+            b.close().await;
+            db.pool.close().await;
+            return Ok(());
+        }
         if mode == "discover" {
             for i in 1..=5 {
                 b.driver
@@ -407,6 +495,8 @@ mod tests {
             (429, "2", Some(1800000)),
             (429, "7200", Some(7200000)),
             (500, "2", None),
+            (503, "3600", Some(3600000)),
+            (503, "invalid", None),
         ] {
             let r: Reply = serde_json::from_value(json!({"status":status,"retry":retry})).unwrap();
             assert_eq!(r.cooldown(&m), delay);

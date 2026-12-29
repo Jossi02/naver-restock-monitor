@@ -6,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const MAX_CONCURRENCY: usize = 20;
+
 #[derive(Deserialize)]
 struct FileConfig {
     store: Option<Store>,
@@ -292,8 +294,8 @@ impl Config {
         }
         let products = products(stores)?;
         ensure!(
-            (1..=4).contains(&m.concurrency),
-            "monitor.concurrency는 1~4입니다"
+            (1..=MAX_CONCURRENCY).contains(&m.concurrency),
+            "monitor.concurrency는 1~{MAX_CONCURRENCY}입니다"
         );
         ensure!(
             range(m.interval_min_seconds, m.interval_max_seconds, 20.)
@@ -347,7 +349,10 @@ impl Config {
         discord: bool,
         telegram: bool,
     ) -> Result<Self> {
-        ensure!((1..=4).contains(&concurrency), "동시 조회 수는 1~4입니다.");
+        ensure!(
+            (1..=MAX_CONCURRENCY).contains(&concurrency),
+            "동시 조회 수는 1~{MAX_CONCURRENCY}입니다."
+        );
         let m = Monitor {
             concurrency,
             ..Default::default()
