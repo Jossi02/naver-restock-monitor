@@ -27,8 +27,19 @@ pub struct Browser {
     driver: WebDriver,
     child: Child,
     #[cfg(windows)]
+    _driver_job: std::os::windows::io::OwnedHandle,
+    #[cfg(windows)]
     background: Option<background::Chrome>,
     origin: String,
+}
+
+#[cfg(windows)]
+impl Drop for Browser {
+    fn drop(&mut self) {
+        // Cancellation can also drop a partially initialized session. The job
+        // handles close its processes without waiting for a synchronous HTTP quit.
+        let _ = self.driver.clone().leak();
+    }
 }
 
 const CHROME_ARGS: &[&str] = &[
@@ -128,6 +139,9 @@ impl Browser {
             .stderr(Stdio::null())
             .spawn()
             .context("ChromeDriver 실행 실패. CHROMEDRIVER_PATH를 확인하세요")?;
+        #[cfg(windows)]
+        let driver_job = background::driver_job(&child)
+            .context("ChromeDriver 프로세스를 관리할 수 없어 실행을 중단했습니다.")?;
         timeout(Duration::from_secs(10), async {
             loop {
                 ensure!(
@@ -177,10 +191,17 @@ impl Browser {
                 caps.add_arg(flag)?
             }
         }
-        let driver = WebDriver::new(format!("http://127.0.0.1:{port}"), caps).await?;
+        // Allow the page/script deadlines to fire first. Also bound a hung driver transport.
+        let config = thirtyfour::common::config::WebDriverConfig::builder()
+            .reqwest_timeout(Duration::from_secs_f64(m.api_timeout_seconds + 30.))
+            .build()?;
+        let driver =
+            WebDriver::new_with_config(format!("http://127.0.0.1:{port}"), caps, config).await?;
         let b = Self {
             driver,
             child,
+            #[cfg(windows)]
+            _driver_job: driver_job,
             #[cfg(windows)]
             background,
             origin: origin.to_string(),
@@ -392,12 +413,17 @@ impl Browser {
     }
 
     pub async fn close(mut self) {
-        if self.driver.quit().await.is_err() {
-            warn!("Chrome 세션 종료 실패")
+        if !matches!(
+            timeout(Duration::from_secs(3), self.driver.clone().quit()).await,
+            Ok(Ok(()))
+        ) {
+            // Do not let thirtyfour synchronously retry DELETE on drop. We own the process.
+            let _ = self.driver.clone().leak();
+            warn!("Chrome 세션 종료 실패. 전용 드라이버를 종료합니다.");
         }
         let _ = self.child.kill().await;
         #[cfg(windows)]
-        if let Some(chrome) = self.background {
+        if let Some(chrome) = self.background.take() {
             chrome.close().await;
         }
     }

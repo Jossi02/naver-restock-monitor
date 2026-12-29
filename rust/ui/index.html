@@ -88,6 +88,20 @@
   <dialog id="settings" aria-labelledby="settingsTitle">
     <form id="options">
       <h2 id="settingsTitle">모니터 설정</h2>
+      <div id="settingsBody">
+      <fieldset id="interval"><legend>조회 주기</legend>
+        <div id="presets">
+          <button type="button" data-min="60">1분</button>
+          <button type="button" data-min="300">5분</button>
+          <button type="button" data-min="300" data-max="600">5~10분 기본</button>
+          <button type="button" data-min="1800">30분</button>
+        </div>
+        <div class="intervalFields">
+          <label>최소 <input id="intervalMin" type="number" min="20" max="31536000" step="1" required> 초</label>
+          <label>최대 <input id="intervalMax" type="number" min="20" max="31536000" step="1" required> 초</label>
+        </div>
+        <p id="intervalHelp"></p>
+      </fieldset>
       <fieldset id="browserMode" hidden><legend>브라우저</legend>
         <label><input type="checkbox" id="backgroundChrome">일반 Chrome을 백그라운드에서 실행</label>
         <p>Headless를 끄고 별도 Windows 데스크톱에서 임시 프로필로 실행합니다. 창을 분리할 수 없으면 조회를 중단합니다.</p>
@@ -106,6 +120,7 @@
         <label><input type="checkbox" id="telegram">Telegram</label>
         <p>외부 알림을 받으려면 앱 실행 전에 해당 채널의 환경변수를 설정하세요. 앱을 닫으면 모니터링이 종료됩니다.</p>
       </fieldset>
+      </div>
       <p class="error" role="alert" id="settingError"></p>
       <div class="actions"><button type="button" id="cancelSettings">취소</button><button class="primary" id="save">저장</button></div>
     </form>

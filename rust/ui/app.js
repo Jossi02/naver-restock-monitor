@@ -191,6 +191,10 @@ $("filters").onclick = e => {
   if (btn) { filter = btn.dataset.filter; renderRows(); }
 };
 $("reset").onclick = () => { filter = "all"; $("query").value = ""; renderRows(); };
+function intervalText(min,max) {
+  const scale = min%3600===0 && max%3600===0 ? 3600 : min%60===0 && max%60===0 ? 60 : 1;
+  return (min===max ? min/scale : min/scale+"~"+max/scale)+(scale===3600 ? "시간" : scale===60 ? "분" : "초");
+}
 function draw() {
   if (!data) return;
   const {phase,paused_until:until,settings,rows,history} = data;
@@ -206,9 +210,11 @@ function draw() {
     ? "자동 조절 "+data.effective+"개 / 상한 "+settings.concurrency+"개"
     : "최대 "+settings.concurrency+"개씩 조회";
   const browser = settings.background_chrome ? "백그라운드 Chrome  ·  " : "";
+  const {min_seconds:min,max_seconds:max} = settings.interval;
+  const {next_check_ms:next,failures} = data.schedule;
   $("summary").textContent = browser+limit+"  ·  "+(paused
     ? stamp(Math.ceil(until / 1000) * 1000, true)+" 이후 조회 가능"
-    : "5~10분 간격  ·  "+providers.join(", ")+" 알림");
+    : "조회 후 "+intervalText(min,max)+" 대기  ·  "+providers.join(", ")+" 알림");
   $("url").disabled = $("add").disabled = locked || paused;
   $("preferences").disabled = locked;
   $("once").disabled = locked || !rows.length || paused;
@@ -217,8 +223,12 @@ function draw() {
   $("toggle").lastElementChild.textContent = phase ? "중지" : "모니터 시작";
   $("add").lastElementChild.textContent = adding ? "확인 중…" : "상품 등록";
   $("hint").hidden = !(adding || phase);
+  const recovery = failures ? "조회 실패 "+failures+"회 · " : "";
   $("hint").textContent = adding ? "Chrome에서 상품명과 첫 재고를 확인하고 있습니다." :
-      "상품을 추가하거나 삭제하려면 모니터를 중지하세요.";
+    phase==="stopping" ? "브라우저를 정리하고 있습니다." :
+    paused ? recovery+"대기가 끝나면 다시 확인합니다." :
+    next ? recovery+"다음 조회 예정 "+stamp(next,true) :
+    failures ? "조회 재시도 중입니다." : "상품 목록과 설정을 변경하려면 모니터를 중지하세요.";
   warn(error?.message || data.issue);
   renderRows();
   if ($("variants").open) renderVariants();
@@ -274,9 +284,34 @@ $("remove").onclick = () => {
   $("confirm").close();
   act("remove_product",{key:removeKey},() => toast("상품을 삭제했습니다."));
 };
+const intervalMin=$("intervalMin"), intervalMax=$("intervalMax");
+function showInterval() {
+  const min=intervalMin.valueAsNumber, max=intervalMax.valueAsNumber;
+  intervalMax.setCustomValidity(min>max ? "최대 시간은 최소 시간보다 크거나 같아야 합니다." : "");
+  for (const b of $("presets").children) {
+    b.setAttribute("aria-pressed",String(min===Number(b.dataset.min) && max===Number(b.dataset.max || b.dataset.min)));
+  }
+  const valid = intervalMin.validity.valid && intervalMax.validity.valid;
+  $("intervalHelp").textContent = valid
+    ? "전체 조회가 끝나면 "+intervalText(min,max)+" 기다립니다. 같은 값을 입력하면 고정됩니다."
+    : min>max ? "최소 시간이 최대 시간보다 큽니다." : "20~31,536,000 사이의 정수로 입력하세요.";
+  $("intervalHelp").classList.toggle("error",!valid);
+  $("save").disabled=!valid;
+}
+function setIntervalFields(min,max) {
+  intervalMin.value=min;
+  intervalMax.value=max;
+  showInterval();
+}
+intervalMin.oninput=intervalMax.oninput=showInterval;
+$("presets").onclick=e=>{
+  const {min,max}=e.target.dataset;
+  if (min) setIntervalFields(min,max || min);
+};
 $("preferences").onclick = () => {
   if (!data) return;
   const s=data.settings;
+  setIntervalFields(s.interval.min_seconds,s.interval.max_seconds);
   $("browserMode").hidden=!data.supports_background_chrome;
   $("backgroundChrome").checked=!!s.background_chrome;
   $("pageOptions").checked=!!s.page_options;
@@ -286,12 +321,14 @@ $("preferences").onclick = () => {
   $("telegram").checked=s.telegram;
   $("settingError").textContent="";
   $("settings").showModal();
+  $("settingsBody").scrollTop=0;
 };
 $("pageOptions").onchange=() => $("parallel").hidden=$("pageOptions").checked;
 $("cancelSettings").onclick = () => $("settings").close();
 $("options").onsubmit = e => {
   e.preventDefault();
   const settings={concurrency:Number($("options").elements.concurrency.value),
+    interval:{min_seconds:intervalMin.valueAsNumber,max_seconds:intervalMax.valueAsNumber},
     background_chrome:!!data.supports_background_chrome && $("backgroundChrome").checked,
     page_options:$("pageOptions").checked,discord:$("discord").checked,telegram:$("telegram").checked};
   act("configure",{settings},() => {

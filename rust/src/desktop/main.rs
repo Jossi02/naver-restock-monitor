@@ -19,6 +19,7 @@ type Reply<T> = Result<T, String>;
 
 #[derive(Default)]
 struct Session {
+    schedule: engine::Schedule,
     phase: Option<&'static str>,
     stop: Option<oneshot::Sender<()>>,
     issue: Option<String>,
@@ -49,6 +50,7 @@ impl Desktop {
 
 #[derive(Serialize)]
 struct Snapshot {
+    schedule: engine::Schedule,
     rows: Vec<Row>,
     history: Vec<(i64, String, i64)>,
     settings: Settings,
@@ -86,6 +88,7 @@ async fn snapshot(app: State<'_, Arc<Desktop>>) -> Reply<Snapshot> {
     let paused_until = c.db.blocked("stock").await.map_err(message)?;
     let s = app.session.lock().unwrap();
     Ok(Snapshot {
+        schedule: s.schedule,
         rows,
         history,
         settings,
@@ -135,19 +138,27 @@ async fn start(once: bool, app: State<'_, Arc<Desktop>>) -> Reply<()> {
     let config = app.catalog.monitor().await.map_err(message)?;
     let (stop, rx) = oneshot::channel();
     *app.session.lock().unwrap() = Session {
+        schedule: Default::default(),
         phase: Some(if once { "checking" } else { "running" }),
         stop: Some(stop),
         issue: None,
     };
     tauri::async_runtime::spawn(async move {
         let _guard = guard;
-        let result = engine::run(&config, &app.catalog.db, once, async {
-            let _ = rx.await;
-            Ok(())
-        })
+        let result = engine::run_with_status(
+            &config,
+            &app.catalog.db,
+            once,
+            async {
+                let _ = rx.await;
+                Ok(())
+            },
+            |schedule| app.session.lock().unwrap().schedule = schedule,
+        )
         .await;
         let mut session = app.session.lock().unwrap();
         session.phase = None;
+        session.schedule = Default::default();
         session.stop = None;
         if let Err(e) = result {
             session.issue = Some(message(e))

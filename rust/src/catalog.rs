@@ -1,6 +1,6 @@
 use crate::{
     browser::Browser,
-    config::{Config, Link, Product},
+    config::{Config, Link, Monitor, Product},
     options::{AlertSelection, Snapshot, Variant},
     state::{State, Stock, now},
 };
@@ -12,8 +12,27 @@ pub struct Catalog {
     pub db: State,
     path: PathBuf,
 }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct Interval {
+    pub min_seconds: u32,
+    pub max_seconds: u32,
+}
+
+impl Default for Interval {
+    fn default() -> Self {
+        let m = Monitor::default();
+        Self {
+            min_seconds: m.interval_min_seconds as u32,
+            max_seconds: m.interval_max_seconds as u32,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub interval: Interval,
     #[serde(default)]
     pub page_options: bool,
     #[serde(default)]
@@ -43,6 +62,8 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS preferences(
                 id INTEGER PRIMARY KEY, concurrency INTEGER NOT NULL, discord INTEGER NOT NULL, telegram INTEGER NOT NULL);
             INSERT OR IGNORE INTO preferences VALUES(1,3,0,0);
+            CREATE TABLE IF NOT EXISTS polling_interval(
+                id INTEGER PRIMARY KEY CHECK(id=1), min_seconds INTEGER NOT NULL, max_seconds INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS page_mode(id INTEGER PRIMARY KEY CHECK(id=1));
             CREATE TABLE IF NOT EXISTS background_chrome(id INTEGER PRIMARY KEY CHECK(id=1));
             CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY,name TEXT NOT NULL,at INTEGER NOT NULL);
@@ -59,18 +80,24 @@ impl Catalog {
     }
 
     pub async fn settings(&self) -> Result<Settings> {
-        let (concurrency, discord, telegram) = sqlx::query_as::<_, (u32, bool, bool)>(
-            "SELECT concurrency,discord,telegram FROM preferences WHERE id=1",
-        )
-        .fetch_one(&self.db.pool)
-        .await?;
+        let (concurrency, discord, telegram, min, max, background_chrome, page_options) =
+            sqlx::query_as::<_, (u32, bool, bool, Option<u32>, Option<u32>, bool, bool)>(
+                "SELECT concurrency,discord,telegram,min_seconds,max_seconds,
+                EXISTS(SELECT 1 FROM background_chrome), EXISTS(SELECT 1 FROM page_mode)
+             FROM preferences LEFT JOIN polling_interval USING(id) WHERE id=1",
+            )
+            .fetch_one(&self.db.pool)
+            .await?;
         Ok(Settings {
-            background_chrome: sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM background_chrome)")
-                .fetch_one(&self.db.pool)
-                .await?,
-            page_options: sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM page_mode)")
-                .fetch_one(&self.db.pool)
-                .await?,
+            interval: min
+                .zip(max)
+                .map(|(min_seconds, max_seconds)| Interval {
+                    min_seconds,
+                    max_seconds,
+                })
+                .unwrap_or_default(),
+            background_chrome,
+            page_options,
             concurrency: concurrency as usize,
             discord,
             telegram,
@@ -80,6 +107,11 @@ impl Catalog {
     pub async fn configure(&self, s: Settings) -> Result<()> {
         self.config(vec![], s)?;
         let mut tx = self.db.pool.begin().await?;
+        sqlx::query("INSERT OR REPLACE INTO polling_interval VALUES(1,?,?)")
+            .bind(s.interval.min_seconds)
+            .bind(s.interval.max_seconds)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("UPDATE preferences SET concurrency=?, discord=?,telegram=? WHERE id=1")
             .bind(s.concurrency as i64)
             .bind(s.discord)
@@ -114,6 +146,9 @@ impl Catalog {
             s.discord,
             s.telegram,
         )?;
+        c.monitor.interval_min_seconds = f64::from(s.interval.min_seconds);
+        c.monitor.interval_max_seconds = f64::from(s.interval.max_seconds);
+        c.monitor.validate_interval()?;
         c.monitor.page_options = s.page_options;
         ensure!(
             !s.background_chrome || cfg!(windows),
@@ -319,6 +354,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interval_defaults_persist_and_invalid_edits_are_atomic() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("interval.sqlite");
+        let app = Catalog::open(&path).await?;
+        let mut settings = app.settings().await?;
+        assert_eq!(
+            settings.interval,
+            Interval {
+                min_seconds: 300,
+                max_seconds: 600
+            }
+        );
+        settings.interval = Interval {
+            min_seconds: 60,
+            max_seconds: 60,
+        };
+        settings.page_options = true;
+        app.configure(settings).await?;
+        app.db.pool.close().await;
+        drop(app);
+        let app = Catalog::open(&path).await?;
+        let saved = app.settings().await?;
+        assert_eq!(saved.interval, settings.interval);
+        let m = app.config(vec![], saved)?.monitor;
+        assert_eq!((m.interval_min_seconds, m.interval_max_seconds), (60., 60.));
+        for (min_seconds, max_seconds) in [(19, 60), (120, 60), (60, 31_536_001)] {
+            settings.interval = Interval {
+                min_seconds,
+                max_seconds,
+            };
+            settings.page_options = false;
+            assert!(app.configure(settings).await.is_err());
+            assert_eq!(app.settings().await?.interval, saved.interval);
+            assert!(app.settings().await?.page_options);
+        }
+        settings.interval = Interval {
+            min_seconds: 20,
+            max_seconds: 90,
+        };
+        app.configure(settings).await?;
+        let m = app.config(vec![], app.settings().await?)?.monitor;
+        assert_eq!((m.interval_min_seconds, m.interval_max_seconds), (20., 90.));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn background_chrome_is_opt_in_and_independent_of_page_mode() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("desktop.sqlite");
@@ -327,6 +408,7 @@ mod tests {
             "concurrency": 3, "discord": false, "telegram": false
         }))?;
         assert!(!s.background_chrome && !app.settings().await?.background_chrome);
+        assert_eq!(s.interval, Interval::default());
         assert!(app.config(vec![], s)?.monitor.headless);
         s.background_chrome = true;
         if !cfg!(windows) {
