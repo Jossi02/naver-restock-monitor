@@ -30,11 +30,12 @@ for (const n of [1,2,3,4,10,20]) {
   label.append(radio,el("span",n+"개"));
   $("caps").append(label);
 }
-let data, filter = "all", pending = "", error = "", removeKey, timer, version = 0;
+let data, filter = "all", pending = "", error = null, removeKey, timer, version = 0;
 const availability = x => x.available === null ? "unknown" : x.available ? "yes" : "no";
 const states = {unknown:"미확인",yes:"판매 중",no:"품절"};
-const stamp = ms => ms ? new Date(ms).toLocaleString("ko-KR", {
-  month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false
+const stamp = (ms, seconds = false) => ms ? new Date(ms).toLocaleString("ko-KR", {
+  month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false,
+  second:seconds ? "2-digit" : undefined
 }) : "—";
 function toast(text) {
   clearTimeout(timer);
@@ -115,7 +116,7 @@ function draw() {
     ? "자동 조절 "+data.effective+"개 / 상한 "+settings.concurrency+"개"
     : "최대 "+settings.concurrency+"개씩 조회";
   $("summary").textContent = limit+"  ·  "+(paused
-    ? stamp(until)+" 이후 조회 가능"
+    ? stamp(Math.ceil(until / 1000) * 1000, true)+" 이후 조회 가능"
     : "5~10분 간격  ·  "+providers.join(", ")+" 알림");
   $("url").disabled = $("add").disabled = locked || paused;
   $("preferences").disabled = locked;
@@ -127,7 +128,7 @@ function draw() {
   $("hint").hidden = !(adding || phase);
   $("hint").textContent = adding ? "Chrome에서 상품명과 첫 재고를 확인하고 있습니다." :
       "상품을 추가하거나 삭제하려면 모니터를 중지하세요.";
-  warn(error || data.issue);
+  warn(error?.message || data.issue);
   renderRows();
   $("noHistory").hidden = !!history.length;
   $("events").replaceChildren(...history.map(([,name,ms]) => {
@@ -143,6 +144,7 @@ async function refresh() {
     if (id !== version) return;
     const changed = JSON.stringify(data) !== JSON.stringify(next);
     const wasPaused = $("status").classList.contains("paused") && next.paused_until <= Date.now();
+    if (wasPaused && error?.cmd === "add_product") error=null;
     data=next;
     if (changed || wasPaused || error) draw();
   } catch (e) { warn(String(e)); }
@@ -150,13 +152,13 @@ async function refresh() {
 async function act(cmd,args,done) {
   if (pending) return;
   pending=cmd;
-  error="";
+  error=null;
   version++;
   draw();
   try { const value=await invoke(cmd,args); if (done) done(value); }
   catch (e) {
     if (cmd === "configure") $("settingError").textContent=String(e);
-    else error=String(e);
+    else error={cmd,message:String(e)};
   } finally {
     pending="";
     await refresh();
@@ -171,7 +173,7 @@ $("register").onsubmit = e => {
     toast(name+" 등록 완료");
   });
 };
-$("url").oninput = () => {error="";warn("");};
+$("url").oninput = () => {error=null;warn("");};
 $("toggle").onclick = () => data.phase ? act("stop") : act("start",{once:false});
 $("once").onclick = () => act("start",{once:true});
 $("back").onclick = () => $("confirm").close();
