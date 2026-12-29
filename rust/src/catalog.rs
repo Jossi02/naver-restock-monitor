@@ -16,6 +16,8 @@ pub struct Catalog {
 pub struct Settings {
     #[serde(default)]
     pub page_options: bool,
+    #[serde(default)]
+    pub background_chrome: bool,
     pub concurrency: usize,
     pub discord: bool,
     pub telegram: bool,
@@ -41,6 +43,7 @@ impl Catalog {
                 id INTEGER PRIMARY KEY, concurrency INTEGER NOT NULL, discord INTEGER NOT NULL, telegram INTEGER NOT NULL);
             INSERT OR IGNORE INTO preferences VALUES(1,3,0,0);
             CREATE TABLE IF NOT EXISTS page_mode(id INTEGER PRIMARY KEY CHECK(id=1));
+            CREATE TABLE IF NOT EXISTS background_chrome(id INTEGER PRIMARY KEY CHECK(id=1));
             CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY,name TEXT NOT NULL,at INTEGER NOT NULL);
             CREATE TRIGGER IF NOT EXISTS desktop_alert AFTER INSERT ON pending WHEN NEW.channel='desktop'
             BEGIN
@@ -61,6 +64,9 @@ impl Catalog {
         .fetch_one(&self.db.pool)
         .await?;
         Ok(Settings {
+            background_chrome: sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM background_chrome)")
+                .fetch_one(&self.db.pool)
+                .await?,
             page_options: sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM page_mode)")
                 .fetch_one(&self.db.pool)
                 .await?,
@@ -79,6 +85,13 @@ impl Catalog {
             .bind(s.telegram)
             .execute(&mut *tx)
             .await?;
+        sqlx::query(if s.background_chrome {
+            "INSERT OR IGNORE INTO background_chrome VALUES(1)"
+        } else {
+            "DELETE FROM background_chrome"
+        })
+        .execute(&mut *tx)
+        .await?;
         if s.page_options {
             sqlx::query("INSERT OR IGNORE INTO page_mode VALUES(1)")
                 .execute(&mut *tx)
@@ -101,6 +114,12 @@ impl Catalog {
             s.telegram,
         )?;
         c.monitor.page_options = s.page_options;
+        ensure!(
+            !s.background_chrome || cfg!(windows),
+            "일반 Chrome 백그라운드 실행은 Windows에서만 지원합니다."
+        );
+        c.monitor.background_chrome = s.background_chrome;
+        c.monitor.headless = !s.background_chrome;
         Ok(c)
     }
     pub async fn monitor(&self) -> Result<Config> {
@@ -243,6 +262,37 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[tokio::test]
+    async fn background_chrome_is_opt_in_and_independent_of_page_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("desktop.sqlite");
+        let app = Catalog::open(&path).await?;
+        let mut s: Settings = serde_json::from_value(serde_json::json!({
+            "concurrency": 3, "discord": false, "telegram": false
+        }))?;
+        assert!(!s.background_chrome && !app.settings().await?.background_chrome);
+        assert!(app.config(vec![], s)?.monitor.headless);
+        s.background_chrome = true;
+        if !cfg!(windows) {
+            assert!(app.configure(s).await.is_err());
+            assert!(!app.settings().await?.background_chrome);
+            return Ok(());
+        }
+        app.configure(s).await?;
+        app.db.pool.close().await;
+        drop(app);
+        let app = Catalog::open(&path).await?;
+        let mut s = app.settings().await?;
+        let m = app.config(vec![], s)?.monitor;
+        assert!(m.background_chrome && !m.headless && !m.page_options);
+        s.page_options = true;
+        s.background_chrome = false;
+        app.configure(s).await?;
+        let m = app.config(vec![], app.settings().await?)?.monitor;
+        assert!(m.page_options && m.headless && !m.background_chrome);
+        Ok(())
     }
 
     #[tokio::test]

@@ -1,3 +1,5 @@
+#[cfg(windows)]
+mod background;
 mod navigation;
 #[cfg(test)]
 mod replay;
@@ -24,8 +26,18 @@ use tracing::{info, warn};
 pub struct Browser {
     driver: WebDriver,
     child: Child,
+    #[cfg(windows)]
+    background: Option<background::Chrome>,
     origin: String,
 }
+
+const CHROME_ARGS: &[&str] = &[
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--no-first-run",
+    "--disable-gpu",
+    "--window-size=1280,800",
+];
 
 #[derive(Debug)]
 pub(crate) struct PageDenied(u64);
@@ -101,6 +113,10 @@ impl Browser {
         }
     }
     async fn launch(m: &Monitor, page: &str, origin: &str) -> Result<Self> {
+        ensure!(
+            !m.background_chrome || (cfg!(windows) && !m.headless),
+            "백그라운드 Chrome 설정을 확인하세요."
+        );
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut driver_cmd = Command::new(m.chromedriver_path.as_deref().unwrap_or("chromedriver"));
         #[cfg(windows)]
@@ -141,25 +157,32 @@ impl Browser {
             let pin = std::env::var("RESTOCK_TEST_PIN")?;
             caps.add_arg(&format!("--ignore-certificate-errors-spki-list={pin}"))?;
         }
-        if m.headless {
-            caps.add_arg("--headless=new")?
-        }
-        if let Some(path) = &m.chrome_binary {
-            caps.set_binary(path)?
-        }
-        for flag in [
-            "--disable-extensions",
-            "--disable-background-networking",
-            "--no-first-run",
-            "--disable-gpu",
-            "--window-size=1280,800",
-        ] {
-            caps.add_arg(flag)?
+        #[cfg(windows)]
+        let background = if m.background_chrome {
+            let (chrome, address) = background::Chrome::start(m.chrome_binary.as_deref()).await?;
+            // Attach only to our own verified session. Never let ChromeDriver start a visible fallback.
+            caps.add_experimental_option("debuggerAddress", json!(address))?;
+            Some(chrome)
+        } else {
+            None
+        };
+        if !m.background_chrome {
+            if m.headless {
+                caps.add_arg("--headless=new")?
+            }
+            if let Some(path) = &m.chrome_binary {
+                caps.set_binary(path)?
+            }
+            for flag in CHROME_ARGS {
+                caps.add_arg(flag)?
+            }
         }
         let driver = WebDriver::new(format!("http://127.0.0.1:{port}"), caps).await?;
         let b = Self {
             driver,
             child,
+            #[cfg(windows)]
+            background,
             origin: origin.to_string(),
         };
         let setup = async {
@@ -373,6 +396,10 @@ impl Browser {
             warn!("Chrome 세션 종료 실패")
         }
         let _ = self.child.kill().await;
+        #[cfg(windows)]
+        if let Some(chrome) = self.background {
+            chrome.close().await;
+        }
     }
 
     async fn fetch(&self, items: &[&Product], m: &Monitor) -> Result<Vec<Reply>> {

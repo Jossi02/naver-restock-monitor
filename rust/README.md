@@ -19,6 +19,16 @@ cargo run --locked --release --features desktop --bin restock-desktop
 
 실행 파일만 만들려면 `cargo build --locked --release --features desktop --bin restock-desktop`을 사용합니다. Windows GNU 빌드에서 `WebView2Loader.dll`이 생성되면 실행 파일과 함께 두세요. 기본 CLI 빌드에는 Tauri가 필요 없습니다.
 
+### 게임 중에 일반 Chrome으로 조회하기 (Windows)
+
+1. 모니터를 중지하고 **설정 → 일반 Chrome을 백그라운드에서 실행**을 켜세요. 기본값은 Headless입니다.
+2. 색상·사이즈별 재고도 필요하면 **상품 페이지에서 옵션별 재고 확인**을 함께 켠 다음 저장하세요. 두 설정은 독립적입니다.
+3. 상단에 **백그라운드 Chrome**이 표시되면 상품을 등록하거나 **한 번 확인**을 누르세요. 이 설정은 모니터링에도 적용됩니다.
+
+앱은 일반 Chrome을 별도의 Windows 데스크톱에서 실행합니다. 사용 중인 데스크톱으로 전환하거나 기존 Chrome 프로필에 연결하지 않습니다. 창 분리에 실패하면 조회를 중단합니다. 세션을 마치면 전용 Chrome을 종료하고 임시 프로필을 정리합니다. Windows 알림 설정과 앱 자체 창은 그대로 유지됩니다.
+
+Chrome과 호환되는 ChromeDriver가 필요합니다. 자동 조회 허용 범위와 요청 제한 대기는 두 실행 방식에 똑같이 적용됩니다. CLI의 `headless: false`는 기존처럼 현재 데스크톱에 창을 열 수 있습니다.
+
 ### 옵션별 재입고 감지
 
 자동 조회가 허용된 상품에 한해 **설정 → 상품 페이지에서 옵션별 재고 확인**을 켜고 저장합니다. CLI는 YAML의 `monitor.page_options`를 `true`로 설정합니다. 기존 설정은 꺼진 상태로 유지됩니다.
@@ -32,7 +42,7 @@ cargo run --locked --release --features desktop --bin restock-desktop
 
 해당 페이지에서 불러온 상품 응답 한 건을 임시 Chrome 세션에서 읽습니다. 페이지 주소, 채널, 상품 번호, 현재 문서가 일치해야 합니다. 별도 재고 요청을 보내거나 기존 조회 방식으로 자동 전환하지 않습니다. 조합 옵션의 재고 수량이 양수이고 사용 가능한 경우에만 선택 가능으로 봅니다. 수량과 원본 응답은 저장하지 않습니다. 옵션이 없는 상품은 응답에서 이를 명시한 경우에 한해 상품 단위로 판정합니다.
 
-판매 중지, 불분명한 응답, 누락된 수량은 미확인으로 처리하고 직전 확정값을 보존합니다. 상품 페이지나 상품 응답에서 HTTP 401·403·419·429·503을 확인하면 옵션 조회를 중단하고 대기 기한을 저장합니다. 사이트 구조와 접근 정책에 따라 등록 또는 갱신이 실패할 수 있습니다. 데스크톱 앱은 창 없는 Chrome을 사용합니다. CLI에서 `headless: false`로 설정하면 Chrome 창이 열릴 수 있습니다.
+판매 중지, 불분명한 응답, 누락된 수량은 미확인으로 처리하고 직전 확정값을 보존합니다. 상품 페이지나 상품 응답에서 HTTP 401·403·419·429·503을 확인하면 옵션 조회를 중단하고 대기 기한을 저장합니다. 사이트 구조와 접근 정책에 따라 등록 또는 갱신이 실패할 수 있습니다.
 
 **로컬 검증**
 
@@ -40,6 +50,12 @@ Chrome과 ChromeDriver를 준비한 뒤 `rust` 폴더에서 실행합니다. 아
 
 ```sh
 cargo test --locked --release --lib browser::replay::page_restock -- --exact --ignored --nocapture
+```
+
+Windows에서는 다음 명령으로 일반 Chrome의 별도 데스크톱 실행, 옵션별 재입고, 정상 종료와 취소 시의 임시 프로필 정리를 검사합니다.
+
+```powershell
+cargo test --locked --release --lib background_ -- --ignored --test-threads=1 --nocapture
 ```
 
 기본 3주기이며 `RESTOCK_REPLAY_ROUNDS`로 횟수를 늘릴 수 있습니다. 기본 제공 데이터는 가상 상품입니다.

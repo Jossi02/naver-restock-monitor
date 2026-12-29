@@ -148,7 +148,8 @@ function draw() {
   const limit = settings.page_options ? "옵션별 순차 조회" : data.effective < settings.concurrency
     ? "자동 조절 "+data.effective+"개 / 상한 "+settings.concurrency+"개"
     : "최대 "+settings.concurrency+"개씩 조회";
-  $("summary").textContent = limit+"  ·  "+(paused
+  const browser = settings.background_chrome ? "백그라운드 Chrome  ·  " : "";
+  $("summary").textContent = browser+limit+"  ·  "+(paused
     ? stamp(Math.ceil(until / 1000) * 1000, true)+" 이후 조회 가능"
     : "5~10분 간격  ·  "+providers.join(", ")+" 알림");
   $("url").disabled = $("add").disabled = locked || paused;
@@ -218,6 +219,8 @@ $("remove").onclick = () => {
 $("preferences").onclick = () => {
   if (!data) return;
   const s=data.settings;
+  $("browserMode").hidden=!data.supports_background_chrome;
+  $("backgroundChrome").checked=!!s.background_chrome;
   $("pageOptions").checked=!!s.page_options;
   $("parallel").hidden=!!s.page_options;
   $("options").elements.concurrency.value=String(s.concurrency);
@@ -231,6 +234,7 @@ $("cancelSettings").onclick = () => $("settings").close();
 $("options").onsubmit = e => {
   e.preventDefault();
   const settings={concurrency:Number($("options").elements.concurrency.value),
+    background_chrome:!!data.supports_background_chrome && $("backgroundChrome").checked,
     page_options:$("pageOptions").checked,discord:$("discord").checked,telegram:$("telegram").checked};
   act("configure",{settings},() => {
     $("settings").close();
