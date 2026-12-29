@@ -1,5 +1,5 @@
 use crate::{
-    browser::{Browser, wait},
+    browser::{Browser, PageDenied, wait},
     config::Config,
     notify::{self, Sender},
     state::{State, ms, now},
@@ -25,6 +25,7 @@ async fn poll(
     let m = &c.monitor;
     let mut cycles = 0;
     let mut failures = 0;
+    let mut page_denied = false;
     loop {
         let remaining = db.blocked("stock").await? - now();
         if remaining > 0 {
@@ -36,10 +37,20 @@ async fn poll(
             match Browser::start(c, db).await {
                 Ok(None) => continue,
                 Ok(Some(b)) => {
+                    page_denied = false;
                     *session = Some(b);
                     cycles = 0;
                 }
                 Err(e) => {
+                    // A refused document is not a driver failure. A second refusal
+                    // after the full cooldown requires a manual access check.
+                    if e.is::<PageDenied>() {
+                        if once || page_denied {
+                            return Err(e);
+                        }
+                        page_denied = true;
+                        continue;
+                    }
                     crate::throttle::Pace::load(db).await?.interrupt(db).await?;
                     if once || c.desktop || e.is::<sqlx::Error>() {
                         return Err(e);

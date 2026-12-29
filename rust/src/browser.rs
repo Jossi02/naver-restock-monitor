@@ -1,3 +1,5 @@
+mod navigation;
+
 use crate::{
     config::{Config, Link, Monitor, Product},
     notify::{backoff, channels, retry_ms},
@@ -21,6 +23,21 @@ pub struct Browser {
     child: Child,
     origin: String,
 }
+
+#[derive(Debug)]
+pub(crate) struct PageDenied(u64);
+
+impl std::fmt::Display for PageDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "상품 상세 페이지 접근이 제한됐습니다(HTTP {}). 재고 조회 전에 중단했습니다. 자동 조회 허용 여부를 확인하세요.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for PageDenied {}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,6 +83,9 @@ pub async fn wait(min: f64, max: f64) {
 
 impl Browser {
     pub async fn start(c: &Config, db: &State) -> Result<Option<Self>> {
+        if db.blocked("stock").await? > now() {
+            return Ok(None);
+        }
         let link = Link::parse(&c.products[0].url)?;
         let b = Self::launch(&c.monitor, &link.url(), "https://brand.naver.com").await?;
         match b.page_info(&c.monitor, &link, db).await {
@@ -106,6 +126,11 @@ impl Browser {
         .await
         .context("ChromeDriver 시작 시간 초과")??;
         let mut caps = DesiredCapabilities::chrome();
+        caps.set_base_capability("goog:loggingPrefs", json!({"performance":"ALL"}))?;
+        caps.add_experimental_option(
+            "perfLoggingPrefs",
+            json!({"enablePage":false,"enableNetwork":true}),
+        )?;
         #[cfg(test)]
         if origin.starts_with("https://127.0.0.1:") {
             // Only trust this run's ephemeral loopback certificate in the test profile.
@@ -141,6 +166,10 @@ impl Browser {
                 .set_page_load_timeout(Duration::from_secs_f64(m.api_timeout_seconds + 15.))
                 .await?;
             b.driver.goto(page).await?;
+            // Stop network event collection before polling. This does not disable traffic.
+            let devtools =
+                thirtyfour::extensions::cdp::ChromeDevTools::new(b.driver.handle.clone());
+            devtools.execute_cdp("Network.disable").await?;
             wait(m.session_setup_wait_seconds, m.session_setup_wait_seconds).await;
             Ok::<_, anyhow::Error>(())
         }
@@ -184,12 +213,32 @@ impl Browser {
             } else {
                 m.cooldown_seconds
             };
+            let document = value["document"] == true;
+            let retry = if document {
+                let url = format!("{}/{}/products/{}", self.origin, link.slug, link.id);
+                navigation::retry_delay(&self.driver, &url, status).await
+            } else {
+                None
+            };
             Pace::load(db)
                 .await?
-                .pause(db, m.concurrency, status == 429, ms(delay))
+                .pause(
+                    db,
+                    m.concurrency,
+                    status == 429,
+                    ms(delay).max(retry.unwrap_or(0)),
+                )
                 .await?;
+            if document {
+                warn!(status, retry_ms=?retry, "상품 상세 페이지 접근 제한");
+                return Err(PageDenied(status).into());
+            }
             return Ok(None);
         }
+        ensure!(
+            value["error"] != "redirect",
+            "상품 페이지가 다른 주소로 이동해 조회를 중단했습니다."
+        );
         Ok(Some(value))
     }
 
@@ -464,6 +513,93 @@ mod tests {
             }
         }
         b.close().await;
+        db.pool.close().await;
+        Ok(())
+    }
+
+    // No config, credentials or external site required. Exercise an actual initial navigation.
+    #[tokio::test]
+    #[ignore = "requires Chrome and ChromeDriver, uses loopback only"]
+    async fn document_429_before_stock() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", server.local_addr()?);
+        let responder = tokio::spawn(async move {
+            let mut pages = 0;
+            loop {
+                let (mut client, _) = server.accept().await.unwrap();
+                let mut buf = [0; 2048];
+                let n = client.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    continue;
+                }
+                let response = if buf.starts_with(b"GET /fixture/products/1 ") {
+                    pages += 1;
+                    assert_eq!(pages, 1, "must not re-request the document to read headers");
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5400\r\nContent-Type: text/html\r\nContent-Length: 7\r\nConnection: close\r\n\r\nlimited"
+                } else {
+                    assert!(
+                        !buf.starts_with(b"GET /n/v2/"),
+                        "no stock fetch during a page block"
+                    );
+                    "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+                };
+                client.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("page.sqlite");
+        let db = State::open(&path).await?;
+        let link = Link::parse("https://brand.naver.com/fixture/products/1")?;
+        let mut c = Config::desktop(
+            vec![link.product("A", "fixture")?],
+            path.clone(),
+            3,
+            false,
+            false,
+        )?;
+        c.monitor.session_setup_wait_seconds = 0.;
+        assert!(c.monitor.headless);
+        let before = now();
+        let b =
+            Browser::launch(&c.monitor, &format!("{origin}/fixture/products/1"), &origin).await?;
+        let result = b.inspect(&c.monitor, &link, &db).await;
+        b.close().await;
+        responder.abort();
+        assert!(responder.await.unwrap_err().is_cancelled());
+        db.pool.close().await;
+        drop(db);
+        let db = State::open(&path).await?;
+        let deadline = db.blocked("stock").await?;
+        assert!(
+            deadline >= before + 5_400_000,
+            "saved {}ms",
+            deadline - before
+        );
+        assert_eq!(Pace::load(&db).await?.limit(3), 1);
+        let denied = result.unwrap_err();
+        assert!(denied.is::<PageDenied>());
+        let message = denied.to_string();
+        assert!(
+            message.contains("상세 페이지") && message.contains("429"),
+            "{message}"
+        );
+        c.monitor.chromedriver_path = Some("must-not-run".into());
+        assert!(Browser::start(&c, &db).await?.is_none());
+        assert!(
+            Browser::discover(&c.monitor, &link, &db)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("제한")
+        );
+        for table in ["stock", "pending"] {
+            let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&db.pool)
+                .await?;
+            assert_eq!(count, 0);
+        }
         db.pool.close().await;
         Ok(())
     }

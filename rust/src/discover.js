@@ -1,13 +1,16 @@
 // Runs only in the temporary Chrome session, never inside the Tauri webview.
 const [origin, slug, id] = arguments;
+const status = performance.getEntriesByType("navigation")[0]?.responseStatus;
+if (location.origin === origin && [401, 403, 429].includes(status)) {
+    return {blocked: status, document: true};
+}
 const here = location.pathname.replace(/\/+$/, "");
 if (location.origin !== origin || here !== "/" + slug + "/products/" + id) {
     return {error: "redirect"};
 }
 const channels = new Set();
 const resources = performance.getEntriesByType("resource");
-const navigation = performance.getEntriesByType("navigation")[0];
-let blocked = navigation?.responseStatus;
+let blocked;
 for (const resource of resources) {
     const url = new URL(resource.name, location.href);
     if (url.origin !== origin) continue;
