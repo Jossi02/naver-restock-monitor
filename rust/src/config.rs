@@ -254,6 +254,16 @@ fn range(min: f64, max: f64, floor: f64) -> bool {
     min >= floor && min <= max && max <= 31_536_000.
 }
 
+impl Monitor {
+    pub(crate) fn validate_interval(&self) -> Result<()> {
+        ensure!(
+            range(self.interval_min_seconds, self.interval_max_seconds, 20.),
+            "조회 대기 시간은 20초~31,536,000초 범위에서 최소가 최대보다 작거나 같아야 합니다."
+        );
+        Ok(())
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let path = path.canonicalize().context("설정 파일 경로 오류")?;
@@ -303,14 +313,13 @@ impl Config {
             (1..=MAX_CONCURRENCY).contains(&m.concurrency),
             "monitor.concurrency는 1~{MAX_CONCURRENCY}입니다"
         );
+        m.validate_interval()?;
         ensure!(
-            range(m.interval_min_seconds, m.interval_max_seconds, 20.)
-                && range(
-                    m.between_products_min_seconds,
-                    m.between_products_max_seconds,
-                    0.
-                )
-                && range(m.backoff_base_seconds, m.backoff_max_seconds, 0.001)
+            range(
+                m.between_products_min_seconds,
+                m.between_products_max_seconds,
+                0.
+            ) && range(m.backoff_base_seconds, m.backoff_max_seconds, 0.001)
                 && range(n.retry_base_seconds, n.retry_max_seconds, 0.001)
                 && range(
                     m.session_setup_wait_seconds,

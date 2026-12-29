@@ -124,6 +124,19 @@ fn kill_on_close_job() -> io::Result<OwnedHandle> {
     }
 }
 
+// Attach before the new-session command, so driver-launched Chrome children
+// cannot outlive a crashed or unresponsive driver on Windows.
+pub(super) fn driver_job(child: &tokio::process::Child) -> Result<OwnedHandle> {
+    let job = kill_on_close_job()?;
+    let process = child
+        .raw_handle()
+        .context("ChromeDriver가 조기 종료됐습니다.")?;
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle() as isize, process as isize) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(job)
+}
+
 pub(super) struct Chrome {
     job: OwnedHandle,
     process: OwnedHandle,

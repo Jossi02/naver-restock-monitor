@@ -34,6 +34,45 @@ async fn page_restock() -> Result<()> {
 
 #[cfg(windows)]
 #[tokio::test]
+#[ignore = "requires Windows, Chrome and ChromeDriver, opens only a blank page"]
+async fn background_driver_crash_cleanup() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("test.sqlite");
+    let db = State::open(&path).await?;
+    let product =
+        Link::parse("https://brand.naver.com/fixture/products/1")?.product("A", "fixture")?;
+    let mut c = Config::desktop(vec![product], path, 1, false, false)?;
+    c.monitor.page_options = true;
+    c.monitor.background_chrome = true;
+    c.monitor.headless = false;
+    let mut b = Browser::launch(&c.monitor, "about:blank", "http://127.0.0.1").await?;
+    let profile = b.background.as_ref().unwrap().profile.path().to_owned();
+    b.child.kill().await?;
+    // Only the dead session is exercised. Stop at the recovery timer, before a new launch.
+    c.monitor.chromedriver_path = Some("disabled-for-test".into());
+    let mut session = Some(b);
+    let wakes = Default::default();
+    let retry = Notify::new();
+    let report = |s: crate::engine::Schedule| {
+        if let Some(next) = s.next_check_ms {
+            assert_eq!(s.failures, 1);
+            assert!(next > now());
+            retry.notify_one();
+        }
+    };
+    tokio::select! {
+        r = crate::engine::poll(&c, &db, &wakes, &mut session, false, &report) =>
+            anyhow::bail!("monitor stopped after a driver crash: {r:?}"),
+        r = timeout(Duration::from_secs(8), retry.notified()) => r?,
+    }
+    assert!(session.is_none());
+    assert!(!profile.exists());
+    assert!(db.next("desktop").await?.is_none());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
 #[ignore = "requires Windows, Chrome and ChromeDriver, uses loopback only"]
 async fn background_page_restock() -> Result<()> {
     replay(true, false).await
