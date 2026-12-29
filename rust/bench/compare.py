@@ -39,6 +39,30 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path.startswith("/fixture/products/"):
+            number = int(self.path.rsplit("/", 1)[1])
+            paths = {1: [("A", 1), ("B", 99)], 3: [("A", 3), ("B", 3)]}
+            urls = [
+                f"/n/v2/channels/{channel}/products/{n}?withWindow=false"
+                for channel, n in paths.get(number, [])
+            ]
+            state = {
+                "product": {
+                    "A": {
+                        "id": number if number in (2, 5) else 999,
+                        "channel": {"channelUid": "B"},
+                    }
+                }
+            }
+            page = (
+                '<!doctype html><meta charset="utf-8">'
+                '<meta property="og:title" content="테스트 상품">'
+                f"<script>window.__PRELOADED_STATE__={json.dumps(state)};"
+                f"window.ready=Promise.all({json.dumps(urls)}.map(u=>fetch(u)"
+                ".then(r=>r.text())));</script>"
+            )
+            self.respond(200, page.encode(), "text/html")
+            return
         match = re.fullmatch(
             r"/n/v2/channels/([AB])/products/(\d+)\?withWindow=false", self.path
         )
@@ -55,6 +79,8 @@ class Handler(BaseHTTPRequestHandler):
         status = 200
         if fixture.mode == "limits":
             status = 429 if store == "B" else 503 if number == 3 else 200
+        if fixture.mode == "discover" and number == 5:
+            status = 429
         sold = number % 2 == 0
         body = json.dumps(
             {"soldout": sold, "productStatusType": "OUTOFSTOCK" if sold else "SALE"}
@@ -195,6 +221,14 @@ def compare(server, path):
             f" samples={times}",
             flush=True,
         )
+
+    server.reset("discover")
+    write_config(path, COUNT, 3)
+    rust_cycles(path, server.server_port, "discover")
+    assert server.seen == Counter(
+        {("A", 1): 2, ("B", 99): 1, ("B", 2): 1, ("A", 3): 1, ("B", 3): 1, ("B", 5): 1}
+    ), server.seen
+    print("URL discovery, metadata, ambiguous/missing channel and 429 passed")
 
 
 def main():

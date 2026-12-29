@@ -6,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub const MAX_CONCURRENCY: usize = 20;
+
 #[derive(Deserialize)]
 struct FileConfig {
     store: Option<Store>,
@@ -52,6 +54,7 @@ pub struct Product {
 #[derive(Deserialize)]
 #[serde(default)]
 pub struct Monitor {
+    pub page_options: bool,
     pub concurrency: usize,
     pub interval_min_seconds: f64,
     pub interval_max_seconds: f64,
@@ -75,6 +78,7 @@ pub struct Monitor {
 impl Default for Monitor {
     fn default() -> Self {
         Self {
+            page_options: false,
             concurrency: 3,
             interval_min_seconds: 300.,
             interval_max_seconds: 600.,
@@ -123,6 +127,7 @@ pub struct Config {
     pub monitor: Monitor,
     pub notifications: Notifications,
     pub database: PathBuf,
+    pub desktop: bool,
     pub discord: Option<String>,
     pub telegram: Option<(String, String)>,
 }
@@ -135,24 +140,62 @@ fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn link_id<'a>(url: &'a str, slug: &str) -> Result<&'a str> {
-    let mut parts = url
-        .split(['?', '#'])
-        .next()
-        .unwrap()
-        .trim_end_matches('/')
-        .split('/');
-    ensure!(
-        parts.next() == Some("https:")
-            && parts.next() == Some("")
-            && matches!(parts.next(), Some("brand.naver.com" | "m.brand.naver.com"))
-            && parts.next() == Some(slug)
-            && parts.next() == Some("products"),
-        "스토어와 일치하는 브랜드스토어 URL이 필요합니다"
-    );
-    let id = parts.next().context("상품 번호 누락")?;
-    ensure!(parts.next().is_none() && digits(id), "상품 URL 형식 오류");
-    Ok(id)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub slug: String,
+    pub id: String,
+}
+impl Link {
+    pub fn parse(raw: &str) -> Result<Self> {
+        ensure!(raw.len() <= 8192, "너무 긴 상품 주소입니다.");
+        let path = raw
+            .trim()
+            .split(['?', '#'])
+            .next()
+            .unwrap()
+            .trim_end_matches('/');
+        let parts: Vec<_> = path.split('/').collect();
+        let [
+            "https:",
+            "",
+            "brand.naver.com" | "m.brand.naver.com",
+            slug,
+            "products",
+            id,
+        ] = parts.as_slice()
+        else {
+            bail!("네이버 브랜드스토어 상품 URL을 입력하세요.");
+        };
+        ensure!(
+            token(slug) && digits(id),
+            "스토어 이름이나 상품 번호를 확인하세요."
+        );
+        Ok(Self {
+            slug: slug.to_string(),
+            id: id.to_string(),
+        })
+    }
+    pub fn url(&self) -> String {
+        format!("https://brand.naver.com/{}/products/{}", self.slug, self.id)
+    }
+
+    pub fn product(&self, channel: &str, name: &str) -> Result<Product> {
+        ensure!(token(channel), "유효한 스토어 채널을 확인하지 못했습니다.");
+        let name = name.trim();
+        ensure!(
+            !name.is_empty() && name.chars().count() <= 512,
+            "상품 이름은 1~512자여야 합니다"
+        );
+        Ok(Product {
+            key: format!("{channel}/{}", self.id),
+            name: name.into(),
+            url: self.url(),
+            path: format!(
+                "/n/v2/channels/{channel}/products/{}?withWindow=false",
+                self.id
+            ),
+        })
+    }
 }
 
 fn products(groups: Vec<Group>) -> Result<Vec<Product>> {
@@ -173,23 +216,18 @@ fn products(groups: Vec<Group>) -> Result<Vec<Product>> {
             "중복 스토어: {slug}"
         );
         for item in products {
-            let id = match (item.id.as_deref(), item.url.as_deref()) {
-                (Some(id), None) if digits(id) => id,
-                (None, Some(url)) => link_id(url.trim(), &slug)?,
+            let link = match (item.id, item.url) {
+                (Some(id), None) if digits(&id) => Link {
+                    slug: slug.clone(),
+                    id,
+                },
+                (None, Some(url)) => Link::parse(&url)?,
                 _ => bail!("상품별로 숫자 id 또는 url 하나를 지정하세요"),
             };
-            ensure!(
-                !item.name.trim().is_empty() && item.name.chars().count() <= 512,
-                "상품 이름은 1~512자여야 합니다"
-            );
-            let key = format!("{channel_id}/{id}");
-            ensure!(seen.insert(key.clone()), "중복 상품: {slug}/{id}");
-            items.push(Product {
-                key,
-                name: item.name.trim().to_owned(),
-                url: format!("https://brand.naver.com/{slug}/products/{id}"),
-                path: format!("/n/v2/channels/{channel_id}/products/{id}?withWindow=false"),
-            });
+            ensure!(link.slug == slug, "스토어와 상품 URL이 일치하지 않습니다.");
+            let p = link.product(&channel_id, &item.name)?;
+            ensure!(seen.insert(p.key.clone()), "중복 상품: {}", link.url());
+            items.push(p);
         }
     }
     ensure!(!items.is_empty(), "감시할 상품이 없습니다");
@@ -234,7 +272,7 @@ impl Config {
             store,
             products: single,
             mut stores,
-            monitor: mut m,
+            monitor: m,
             notifications: n,
             state_file,
             database,
@@ -258,8 +296,8 @@ impl Config {
         }
         let products = products(stores)?;
         ensure!(
-            (1..=4).contains(&m.concurrency),
-            "monitor.concurrency는 1~4입니다"
+            (1..=MAX_CONCURRENCY).contains(&m.concurrency),
+            "monitor.concurrency는 1~{MAX_CONCURRENCY}입니다"
         );
         ensure!(
             range(m.interval_min_seconds, m.interval_max_seconds, 20.)
@@ -291,10 +329,63 @@ impl Config {
                 && n.max_total_attempts > 0,
             "시도 횟수는 1 이상이어야 합니다"
         );
+        let database = root.join(database.unwrap_or_else(|| {
+            format!(
+                "{}.rust.sqlite",
+                state_file.unwrap_or_else(|| "var/state.json".into())
+            )
+        }));
+        ensure!(
+            database
+                .extension()
+                .is_some_and(|x| x == "sqlite" || x == "sqlite3"),
+            "database는 .sqlite 또는 .sqlite3 파일이어야 합니다"
+        );
+        Self::complete(products, m, n, database, get, false)
+    }
+
+    pub fn desktop(
+        products: Vec<Product>,
+        database: PathBuf,
+        concurrency: usize,
+        discord: bool,
+        telegram: bool,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=MAX_CONCURRENCY).contains(&concurrency),
+            "동시 조회 수는 1~{MAX_CONCURRENCY}입니다."
+        );
+        let m = Monitor {
+            concurrency,
+            ..Default::default()
+        };
+        let n = Notifications {
+            discord_enabled: discord,
+            telegram_enabled: telegram,
+            ..Default::default()
+        };
+        Self::complete(
+            products,
+            m,
+            n,
+            database,
+            |key| env::var(key).ok().filter(|s| !s.is_empty()),
+            true,
+        )
+    }
+
+    fn complete(
+        products: Vec<Product>,
+        mut m: Monitor,
+        n: Notifications,
+        database: PathBuf,
+        get: impl Fn(&str) -> Option<String>,
+        desktop: bool,
+    ) -> Result<Self> {
         m.chrome_binary = m.chrome_binary.or_else(|| get("CHROME_BINARY"));
         m.chromedriver_path = m.chromedriver_path.or_else(|| get("CHROMEDRIVER_PATH"));
         ensure!(
-            n.discord_enabled || n.telegram_enabled,
+            desktop || n.discord_enabled || n.telegram_enabled,
             "알림 채널이 필요합니다"
         );
         let discord = if n.discord_enabled {
@@ -327,23 +418,12 @@ impl Config {
         } else {
             None
         };
-        let database = root.join(database.unwrap_or_else(|| {
-            format!(
-                "{}.rust.sqlite",
-                state_file.unwrap_or_else(|| "var/state.json".into())
-            )
-        }));
-        ensure!(
-            database
-                .extension()
-                .is_some_and(|x| x == "sqlite" || x == "sqlite3"),
-            "database는 .sqlite 또는 .sqlite3 파일이어야 합니다"
-        );
         Ok(Self {
             products,
             monitor: m,
             notifications: n,
             database,
+            desktop,
             discord,
             telegram,
         })

@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Restock · 재입고 모니터</title>
+  <link rel="stylesheet" href="app.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header><div class="bar">
+    <strong class="brand"><img src="mark.svg" alt="">Restock</strong>
+    <nav aria-label="화면">
+      <button id="watch" aria-pressed="true">상품 목록</button>
+      <button id="log" aria-pressed="false">알림 기록</button>
+    </nav>
+    <button class="plain" id="preferences"><i data-icon="gear"></i>설정</button>
+  </div></header>
+  <main>
+    <div class="heading">
+      <div>
+        <div class="line"><h1>재입고 모니터</h1><span class="badge" id="status">준비 중</span></div>
+        <p id="summary"></p>
+      </div>
+      <div class="controls">
+        <button id="once" disabled><i data-icon="refresh"></i>한 번 확인</button>
+        <button class="primary" id="toggle" disabled><i data-icon="play"></i><span>모니터 시작</span></button>
+      </div>
+    </div>
+    <p id="warning" role="alert" hidden></p>
+    <section id="products" aria-label="상품 관리">
+      <form id="register" class="card">
+        <label class="address"><i data-icon="link"></i>
+          <input id="url" type="url" autocomplete="off" aria-label="상품 URL" spellcheck="false" required maxlength="8192" placeholder="네이버 브랜드스토어 상품 URL을 붙여넣으세요">
+        </label>
+        <button type="submit" id="add" class="primary"><i data-icon="plus"></i><span>상품 등록</span></button>
+      </form>
+      <p id="hint" hidden></p>
+      <div class="card list">
+        <div class="toolbar">
+          <div id="filters" aria-label="재고 상태">
+            <button data-filter="all" aria-pressed="true">전체 <b>0</b></button>
+            <button data-filter="yes">판매 중 <b>0</b></button>
+            <button data-filter="no">품절 <b>0</b></button>
+            <button data-filter="unknown">미확인 <b>0</b></button>
+          </div>
+          <label class="search"><i data-icon="search"></i><input type="search" id="query" aria-label="상품 및 옵션 검색" placeholder="상품명, 스토어, 옵션"></label>
+        </div>
+        <div class="empty" id="empty">
+          <img src="parcel.svg" alt="">
+          <h2>첫 상품을 등록해 보세요</h2>
+          <p>상품 링크 하나로 재고를 확인하고, 재입고되면 알림을 받아보세요.</p>
+        </div>
+        <div id="nothing" class="empty" hidden><h2>조건에 맞는 상품이 없습니다</h2><button id="reset">필터 초기화</button></div>
+        <table hidden id="table">
+          <thead><tr><th>상품</th><th>재고 상태</th><th>마지막 확인</th><th>관리</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+    </section>
+    <section id="activity" class="card list" hidden>
+      <div class="toolbar"><h2>재입고 기록</h2><small>최근 50건</small></div>
+      <div id="noHistory" class="empty"><i data-icon="bell"></i><h2>아직 재입고 기록이 없습니다</h2>
+        <p>품절이었던 상품이 판매 중으로 바뀌면 여기에 표시됩니다.</p>
+      </div>
+      <ul id="events"></ul>
+    </section>
+  </main>
+  <dialog id="variants" aria-labelledby="variantTitle">
+    <h2 id="variantTitle">옵션별 재고</h2>
+    <p id="variantName"></p>
+    <label class="search"><i data-icon="search"></i><input type="search" id="variantQuery" aria-label="옵션 검색" placeholder="색상 또는 사이즈 검색"></label>
+    <p id="variantCount" aria-live="polite"></p>
+    <ul id="variantList"></ul>
+    <form method="dialog" class="actions"><button>닫기</button></form>
+  </dialog>
+  <dialog id="settings" aria-labelledby="settingsTitle">
+    <form id="options">
+      <h2 id="settingsTitle">모니터 설정</h2>
+      <fieldset><legend>조회 방식</legend>
+        <label><input type="checkbox" id="pageOptions">상품 페이지에서 옵션별 재고 확인</label>
+        <p>자동 조회가 허용된 상품에만 사용하세요. 한 번에 한 상품씩 확인하며 모든 옵션의 재입고를 알립니다. 끄면 옵션 기록과 대기 중인 옵션 알림을 삭제합니다.</p>
+      </fieldset>
+      <fieldset id="parallel"><legend>동시 조회 상한</legend>
+        <div id="caps"></div>
+        <p>요청 제한이 발생하면 동시 조회 수를 절반으로 줄입니다. 대기 후 세 주기 연속 정상 확인하면 한 개씩 늘립니다.</p>
+      </fieldset>
+      <fieldset><legend>재입고 알림</legend>
+        <label><input type="checkbox" checked disabled>PC 알림 및 앱 기록</label>
+        <label><input type="checkbox" id="discord">Discord</label>
+        <label><input type="checkbox" id="telegram">Telegram</label>
+        <p>외부 알림을 받으려면 앱 실행 전에 해당 채널의 환경변수를 설정하세요. 앱을 닫으면 모니터링이 종료됩니다.</p>
+      </fieldset>
+      <p class="error" role="alert" id="settingError"></p>
+      <div class="actions"><button type="button" id="cancelSettings">취소</button><button class="primary" id="save">저장</button></div>
+    </form>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="deleteTitle">
+    <h2 id="deleteTitle">상품을 삭제할까요?</h2><p id="removeName"></p>
+    <p>이 상품의 재고 확인과 대기 중인 알림이 취소됩니다.</p>
+    <div class="actions"><button id="back">취소</button><button class="danger" id="remove">삭제</button></div>
+  </dialog>
+  <div role="status" id="toast" hidden></div>
+</body>
+</html>

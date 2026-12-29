@@ -45,6 +45,12 @@ fn multi_store_identity_and_urls() -> Result<()> {
     assert_eq!(c.products[0].key, "A/123");
     assert_eq!(c.products[1].key, "B/123");
     assert_eq!(c.monitor.concurrency, 3);
+    assert!(!c.monitor.page_options);
+    assert!(
+        config(&format!("{MULTI}monitor: {{page_options: true}}"))?
+            .monitor
+            .page_options
+    );
     assert!(config(&MULTI.replace("channel_id: B", "channel_id: A")).is_err());
     for bad in [
         "brand.naver.com.evil",
@@ -63,7 +69,11 @@ fn limits_and_v1_yaml() -> Result<()> {
     let base = include_str!("../../config.example.yaml");
     let c = config(base)?;
     assert!(c.database.ends_with("var/state.json.rust.sqlite"));
-    for n in [0, 5] {
+    for n in [1, 4, 10, 20] {
+        let c = config(&format!("{MULTI}monitor: {{concurrency: {n}}}"))?;
+        assert_eq!(c.monitor.concurrency, n);
+    }
+    for n in [0, 21] {
         assert!(config(&format!("{MULTI}monitor: {{concurrency: {n}}}")).is_err());
     }
     assert!(config(&format!("{MULTI}monitor: {{interval_min_seconds: 19}}")).is_err());

@@ -1,11 +1,25 @@
 [package]
 name = "restock-v2"
+default-run = "restock-v2"
 version = "0.1.0"
 edition = "2024"
 publish = false
 license = "MIT"
 
+[features]
+desktop = ["dep:tauri", "dep:tauri-build", "dep:tauri-plugin-notification"]
+
+[[bin]]
+name = "restock-desktop"
+path = "src/desktop/main.rs"
+required-features = ["desktop"]
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }
+
 [dependencies]
+tauri = { version = "2", default-features = false, features = ["wry", "custom-protocol"], optional = true }
+tauri-plugin-notification = { version = "2", optional = true }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 dotenvy = "0.15"

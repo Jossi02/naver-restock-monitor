@@ -25,6 +25,9 @@ pub fn backoff(base: f64, cap: f64, attempt: u32) -> f64 {
 
 pub fn channels(c: &Config) -> Vec<&'static str> {
     let mut names = vec![];
+    if c.desktop {
+        names.push("desktop")
+    }
     if c.discord.is_some() {
         names.push("discord")
     }
