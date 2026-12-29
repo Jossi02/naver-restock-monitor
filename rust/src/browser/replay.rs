@@ -29,17 +29,24 @@ fn fixtures() -> Result<Vec<Value>> {
 #[tokio::test]
 #[ignore = "requires Chrome and ChromeDriver, uses loopback only"]
 async fn page_restock() -> Result<()> {
-    replay(false).await
+    replay(false, false).await
 }
 
 #[cfg(windows)]
 #[tokio::test]
 #[ignore = "requires Windows, Chrome and ChromeDriver, uses loopback only"]
 async fn background_page_restock() -> Result<()> {
-    replay(true).await
+    replay(true, false).await
 }
 
-async fn replay(background: bool) -> Result<()> {
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "requires Windows, Chrome and ChromeDriver, uses loopback only"]
+async fn background_selected_restock() -> Result<()> {
+    replay(true, true).await
+}
+
+async fn replay(background: bool, selected_only: bool) -> Result<()> {
     let mut items = fixtures()?;
     let count = items.len();
     assert_eq!(count, 4);
@@ -69,6 +76,19 @@ async fn replay(background: bool) -> Result<()> {
     c.monitor.session_setup_wait_seconds = 0.35;
     c.monitor.between_products_min_seconds = 0.;
     c.monitor.between_products_max_seconds = 0.;
+    if selected_only {
+        let mut settings = app.settings().await?;
+        settings.page_options = true;
+        app.configure(settings).await?;
+        let product = &c.products[0];
+        sqlx::query("INSERT INTO items VALUES(?,?,?,'A')")
+            .bind(&product.key)
+            .bind(&product.url)
+            .bind(&product.name)
+            .execute(&db.pool)
+            .await?;
+        items[0]["optionCombinations"][1]["stockQuantity"] = json!(0);
+    }
     let target = &items[0]["optionCombinations"][0];
     assert_eq!(target["stockQuantity"], 0);
     let combinations = items
@@ -143,6 +163,9 @@ async fn replay(background: bool) -> Result<()> {
                 assert_eq!(idx, iteration % count);
                 if iteration == count {
                     items[0]["optionCombinations"][0]["stockQuantity"] = json!(1);
+                    if selected_only {
+                        items[0]["optionCombinations"][1]["stockQuantity"] = json!(1);
+                    }
                 }
                 ("application/json", items[idx].to_string())
             } else {
@@ -186,6 +209,12 @@ async fn replay(background: bool) -> Result<()> {
                 summary.confirmed == 3 && !summary.paused,
                 "round {round}: {summary:?}"
             );
+            if selected_only && round == 0 {
+                let row = app.list().await?.remove(0);
+                let v = &row.variants[0];
+                app.set_variant_alerts(&row.key, Some([(v.id.clone(), v.label.clone())].into()))
+                    .await?;
+            }
             sender
                 .run(db, &c.notifications, &Notify::new(), true)
                 .await?;
@@ -206,7 +235,8 @@ async fn replay(background: bool) -> Result<()> {
             )
             .fetch_one(&db.pool)
             .await?;
-            assert_eq!(totals, (total as i64, (available + expected) as i64));
+            let restocked = expected * if selected_only { 2 } else { 1 };
+            assert_eq!(totals, (total as i64, (available + restocked) as i64));
             if round < 3 || (round + 1) % 10 == 0 || round + 1 == rounds {
                 println!(
                     "round={} options={} available={} alerts={} elapsed={:.1}s",

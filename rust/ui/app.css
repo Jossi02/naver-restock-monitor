@@ -67,15 +67,36 @@ td:last-child button { margin:auto }
 td:last-child button:enabled:hover { background:#ffedf0; color:#bd3249 }
 td strong,td small { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 td small { margin-top:3px }
-.variantButton { padding:4px 0; margin-top:4px; border:0; color:var(--blue); background:transparent; font-size:13px }
+.variantButton { padding:4px 0; margin-top:4px; border:0; color:var(--blue); background:transparent; font-size:13px; white-space:normal; text-align:left }
 .variantButton:hover { text-decoration:underline }
-#variants { width:min(490px,94vw) }
+#variants { width:min(508px,94vw) }
+#variants[open] { display:flex; flex-direction:column; max-height:calc(100vh - 32px) }
+#variants > :not(#variantList) { flex-shrink:0 }
+#variants h2 { margin-bottom:0 }
+#variantName { margin:3px 0 17px; max-height:6vh; overflow:auto }
+#alertScope { display:flex; gap:22px; padding:0; margin:0 }
+#alertScope label { margin:6px 0 0; cursor:pointer }
+#alertScope input { margin:0; accent-color:var(--blue); width:16px; height:16px }
+#variantHint { margin:6px 0 14px; max-height:12vh; overflow:auto }
 #variants .search { width:100% }
-#variantList { max-height:44vh; overflow:auto }
-#variantList li { padding:10px 4px; font-size:14px }
+#variantList { max-height:42vh; min-height:44px; overflow:auto }
+#variantList li { padding:0; font-size:14px }
+#variantList label { width:100%; gap:10px; padding:10px 8px }
+#variantList input { flex:none; margin:0 }
+#variantList label:has(input:enabled) { cursor:pointer }
+#variantList label:has(input:enabled):hover { background:#f7f8fc }
+#variantList label:has(input:checked) { background:#f0f2ff; color:var(--blue) }
 #variantList .stock { flex:none }
 #variantCount { font-size:13px; color:var(--muted) }
-#variants .actions { display:flex }
+#variantError:empty { display:none }
+#variants .actions { margin-top:16px }
+#selectionCount { margin-right:auto; color:var(--blue) }
+@media(max-height:620px) {
+  #variants { padding:18px 22px }
+  #variantName { margin-bottom:8px }
+  #variantHint { margin-bottom:8px }
+  #variants .actions { margin-top:10px }
+}
 tr:last-child td { border:0 }
 ul { padding:0; list-style:none }
 li { padding:18px 24px; border-bottom:1px solid var(--border) }

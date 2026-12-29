@@ -2,7 +2,10 @@
 use crate::state::Stock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+
+// Keep the label as well as the store's ID so a reused ID cannot change the subscription.
+pub type AlertSelection = BTreeMap<String, String>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Variant {

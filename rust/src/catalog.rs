@@ -1,7 +1,7 @@
 use crate::{
     browser::Browser,
     config::{Config, Link, Product},
-    options::{Snapshot, Variant},
+    options::{AlertSelection, Snapshot, Variant},
     state::{State, Stock, now},
 };
 use anyhow::{Result, ensure};
@@ -26,6 +26,7 @@ pub struct Settings {
 #[derive(Serialize)]
 pub struct Row {
     pub variants: Vec<Variant>,
+    pub selected: Option<AlertSelection>,
     pub key: String,
     pub name: String,
     pub url: String,
@@ -136,15 +137,28 @@ impl Catalog {
         self.config(products, self.settings().await?)
     }
     pub async fn list(&self) -> Result<Vec<Row>> {
-        let rows = sqlx::query_as::<_, (String, String, String, Option<bool>, Option<i64>,Option<String>)>(
-            "SELECT items.product,name,url,observed,checked_ms,variants
-            FROM items LEFT JOIN stock USING(product) LEFT JOIN option_stock USING(product) ORDER BY items.rowid DESC",
+        let rows = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                Option<bool>,
+                Option<i64>,
+                Option<String>,
+                Option<String>,
+            ),
+        >(
+            "SELECT items.product,name,url,observed,checked_ms,variants,selected
+            FROM items LEFT JOIN stock USING(product) LEFT JOIN option_stock USING(product)
+            LEFT JOIN option_alerts USING(product) ORDER BY items.rowid DESC",
         )
         .fetch_all(&self.db.pool)
         .await?;
         rows.into_iter()
-            .map(|(key, name, url, available, checked, variants)| {
+            .map(|(key, name, url, available, checked, variants, selected)| {
                 Ok(Row {
+                    selected: selected.as_deref().map(serde_json::from_str).transpose()?,
                     variants: if available.is_some() {
                         serde_json::from_str(variants.as_deref().unwrap_or("[]"))?
                     } else {
@@ -159,6 +173,46 @@ impl Catalog {
             })
             .collect()
     }
+    pub async fn set_variant_alerts(
+        &self,
+        key: &str,
+        selected: Option<AlertSelection>,
+    ) -> Result<()> {
+        let mut tx = self.db.pool.begin().await?;
+        let variants = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT CASE WHEN observed IS NOT NULL AND EXISTS(SELECT 1 FROM page_mode)
+                    THEN variants END FROM items JOIN stock USING(product)
+                    LEFT JOIN option_stock USING(product) WHERE product=?",
+        )
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("등록된 상품을 찾을 수 없습니다."))?;
+        if let Some(selection) = selected {
+            ensure!(!selection.is_empty(), "알림을 받을 옵션을 선택하세요.");
+            let current: Vec<Variant> = serde_json::from_str(variants.as_deref().unwrap_or("[]"))?;
+            let keep: Vec<_> = current
+                .iter()
+                .filter(|v| selection.get(&v.id) == Some(&v.label))
+                .map(|v| format!("{key}#{}", v.id))
+                .collect();
+            ensure!(
+                keep.len() == selection.len(),
+                "옵션 목록이 변경됐습니다. 재고를 확인한 뒤 다시 선택하세요."
+            );
+            sqlx::query("INSERT INTO option_alerts VALUES(?,?) ON CONFLICT(product) DO UPDATE SET selected=excluded.selected")
+                .bind(key).bind(serde_json::to_string(&selection)?).execute(&mut *tx).await?;
+            State::retain_variant_jobs(&mut tx, key, &keep).await?;
+        } else {
+            sqlx::query("DELETE FROM option_alerts WHERE product=?")
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn history(&self) -> Result<Vec<(i64, String, i64)>> {
         Ok(
             sqlx::query_as("SELECT id,name,at FROM history ORDER BY id DESC")
@@ -292,6 +346,163 @@ mod tests {
         app.configure(s).await?;
         let m = app.config(vec![], app.settings().await?)?.monitor;
         assert!(m.page_options && m.headless && !m.background_chrome);
+        Ok(())
+    }
+
+    async fn with_variants(path: &Path) -> Result<(Catalog, Product)> {
+        let app = Catalog::open(path).await?;
+        let mut settings = app.settings().await?;
+        settings.page_options = true;
+        app.configure(settings).await?;
+        let link = Link::parse("https://brand.naver.com/shop/products/123")?;
+        app.insert(&link, "A", "상품", observed(false, false))
+            .await?;
+        let product = app.monitor().await?.products.remove(0);
+        Ok((app, product))
+    }
+
+    #[tokio::test]
+    async fn selected_variants_persist_and_filter_every_channel() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("alerts.sqlite");
+        let (app, p) = with_variants(&path).await?;
+        assert!(app.list().await?[0].selected.is_none());
+        let selection = AlertSelection::from([
+            ("10".into(), "블랙 / 240".into()),
+            ("30".into(), "화이트 / 230".into()),
+        ]);
+        app.set_variant_alerts(&p.key, Some(selection.clone()))
+            .await?;
+        app.db.pool.close().await;
+        drop(app);
+        let app = Catalog::open(&path).await?;
+        assert_eq!(app.list().await?[0].selected.as_ref(), Some(&selection));
+        let channels = ["desktop", "discord", "telegram"];
+        let observe = async |s: Snapshot| {
+            app.db
+                .record_snapshot(&p, &s, false, &channels, now())
+                .await
+        };
+        assert!(!observe(observed(false, true)).await?);
+        assert!(app.history().await?.is_empty());
+        assert!(app.list().await?[0].variants[1].available);
+        let mut both = observed(true, true);
+        both.variants.reverse();
+        assert!(observe(both).await?);
+        assert!(!observe(observed(true, true)).await?);
+        for channel in channels {
+            let job = app.db.next(channel).await?.unwrap();
+            assert_eq!(job.name, "상품 · 블랙 / 240");
+            app.db.remove(job.id).await?;
+            assert!(app.db.next(channel).await?.is_none());
+        }
+        assert_eq!(app.history().await?.len(), 1);
+        app.set_variant_alerts(&p.key, None).await?;
+        assert!(!observe(observed(true, true)).await?);
+        assert!(!observe(observed(true, false)).await?);
+        assert!(observe(observed(true, true)).await?);
+        assert_eq!(
+            app.db.next("telegram").await?.unwrap().name,
+            "상품 · 블랙 / 250"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn changing_selection_prunes_only_that_products_pending_jobs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (app, p) = with_variants(&dir.path().join("jobs.sqlite")).await?;
+        let link = Link::parse("https://brand.naver.com/other/products/123")?;
+        app.insert(&link, "B", "다른 상품", observed(false, false))
+            .await?;
+        let other = link.product("B", "다른 상품")?;
+        let channels = ["desktop", "discord", "telegram"];
+        for product in [&p, &other] {
+            assert!(
+                app.db
+                    .record_snapshot(product, &observed(true, true), false, &channels, now())
+                    .await?
+            );
+        }
+        let selected = AlertSelection::from([("20".into(), "블랙 / 250".into())]);
+        app.set_variant_alerts(&p.key, Some(selected.clone()))
+            .await?;
+        for bad in [
+            AlertSelection::new(),
+            [("10".into(), "잘못된 이름".into())].into(),
+            [("99".into(), "블랙 / 250".into())].into(),
+        ] {
+            assert!(app.set_variant_alerts(&p.key, Some(bad)).await.is_err());
+        }
+        assert!(
+            app.set_variant_alerts("missing", Some(selected.clone()))
+                .await
+                .is_err()
+        );
+        let rows = app.list().await?;
+        assert!(rows[0].selected.is_none());
+        assert_eq!(rows[1].selected.as_ref(), Some(&selected));
+        for channel in channels {
+            let names: Vec<String> =
+                sqlx::query_scalar("SELECT name FROM pending WHERE channel=? ORDER BY id")
+                    .bind(channel)
+                    .fetch_all(&app.db.pool)
+                    .await?;
+            assert_eq!(
+                names,
+                [
+                    "상품 · 블랙 / 250",
+                    "다른 상품 · 블랙 / 240",
+                    "다른 상품 · 블랙 / 250"
+                ]
+            );
+        }
+        app.remove(&p.key).await?;
+        app.insert(&Link::parse(&p.url)?, "A", "재등록", observed(false, false))
+            .await?;
+        assert!(app.list().await?.iter().all(|row| row.selected.is_none()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn selected_alerts_never_expand_when_options_change_or_disappear() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (app, p) = with_variants(&dir.path().join("changed.sqlite")).await?;
+        let selected = AlertSelection::from([("10".into(), "블랙 / 240".into())]);
+        app.set_variant_alerts(&p.key, Some(selected.clone()))
+            .await?;
+        let observe = async |s: Snapshot| {
+            app.db
+                .record_snapshot(&p, &s, false, &["desktop"], now())
+                .await
+        };
+        assert!(!observe(Stock::Unknown.into()).await?);
+        assert!(
+            app.set_variant_alerts(&p.key, Some(selected.clone()))
+                .await
+                .is_err()
+        );
+        for available in [false, true] {
+            let mut replaced = observed(available, available);
+            replaced.variants[0].label = "그린 / 240".into();
+            replaced.variants[1].label = "블랙 / 240".into();
+            assert!(!observe(replaced).await?);
+        }
+        assert!(!observe(Stock::Out.into()).await?);
+        assert!(!observe(Stock::In.into()).await?);
+        assert!(!observe(observed(false, false)).await?);
+        let mut settings = app.settings().await?;
+        settings.page_options = false;
+        app.configure(settings).await?;
+        assert_eq!(app.list().await?[0].selected.as_ref(), Some(&selected));
+        assert!(!observe(Stock::Out.into()).await?);
+        assert!(!observe(Stock::In.into()).await?);
+        settings.page_options = true;
+        app.configure(settings).await?;
+        assert!(!observe(observed(false, false)).await?);
+        assert!(app.history().await?.is_empty());
+        assert!(observe(observed(true, true)).await?);
+        assert_eq!(app.history().await?.len(), 1);
         Ok(())
     }
 

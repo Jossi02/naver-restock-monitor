@@ -1,5 +1,5 @@
 use crate::config::Product;
-use crate::options::{Snapshot, Variant};
+use crate::options::{AlertSelection, Snapshot, Variant};
 use anyhow::{Context, Result};
 use sqlx::{
     SqlitePool,
@@ -74,6 +74,9 @@ impl State {
           CREATE TABLE IF NOT EXISTS option_stock(
             product TEXT PRIMARY KEY REFERENCES stock(product) ON DELETE CASCADE,
             variants TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS option_alerts(
+            product TEXT PRIMARY KEY REFERENCES stock(product) ON DELETE CASCADE,
+            selected TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS pending (
             id INTEGER PRIMARY KEY AUTOINCREMENT, product TEXT NOT NULL, channel TEXT NOT NULL,
             name TEXT NOT NULL, url TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL,
@@ -147,6 +150,23 @@ impl State {
             .await
     }
 
+    pub(crate) async fn retain_variant_jobs(
+        conn: &mut sqlx::SqliteConnection,
+        product: &str,
+        keep: &[String],
+    ) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM pending WHERE product=? OR (instr(product,?||'#')=1
+              AND product NOT IN (SELECT value FROM json_each(?)))",
+        )
+        .bind(product)
+        .bind(product)
+        .bind(serde_json::to_string(keep)?)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
     pub async fn record_snapshot(
         &self,
         p: &Product,
@@ -157,12 +177,13 @@ impl State {
     ) -> Result<bool> {
         let stock = snapshot.stock;
         let mut tx = self.pool.begin().await?;
-        let before =
-            sqlx::query_scalar::<_, Option<bool>>("SELECT confirmed FROM stock WHERE product=?")
-                .bind(&p.key)
-                .fetch_optional(&mut *tx)
-                .await?
-                .flatten();
+        let (before, selected) = sqlx::query_as::<_, (Option<bool>, Option<String>)>(
+            "SELECT confirmed, selected FROM stock LEFT JOIN option_alerts USING(product) WHERE product=?",
+        )
+        .bind(&p.key)
+        .fetch_optional(&mut *tx)
+        .await?
+        .unwrap_or_default();
         let observed = match stock {
             Stock::In => Some(true),
             Stock::Out => Some(false),
@@ -186,13 +207,14 @@ impl State {
                 .bind(&p.key)
                 .execute(&mut *tx)
                 .await?;
-            if stock == Stock::Out {
+            if stock == Stock::Out || selected.is_some() {
                 sqlx::query("DELETE FROM pending WHERE product=?")
                     .bind(&p.key)
                     .execute(&mut *tx)
                     .await?;
             }
-            if transition(before, stock, initial) {
+            // Never substitute a product-wide alert for a selected combination.
+            if selected.is_none() && transition(before, stock, initial) {
                 alerts.push((p.key.clone(), p.name.clone()));
             }
         } else {
@@ -204,8 +226,18 @@ impl State {
             let previous: Vec<Variant> = serde_json::from_str(old.as_deref().unwrap_or("[]"))?;
             let by_id: std::collections::HashMap<_, _> =
                 previous.iter().map(|v| (&v.id, v)).collect();
+            let selection = selected
+                .as_deref()
+                .map(serde_json::from_str::<AlertSelection>)
+                .transpose()?;
             let mut keep = vec![];
             for v in variants.iter().filter(|v| v.available) {
+                if selection
+                    .as_ref()
+                    .is_some_and(|s| s.get(&v.id) != Some(&v.label))
+                {
+                    continue;
+                }
                 let key = format!("{}#{}", p.key, v.id);
                 // A new or relabelled option establishes a baseline. Never infer a restock.
                 if let Some(last) = by_id.get(&v.id).filter(|last| last.label == v.label) {
@@ -216,15 +248,7 @@ impl State {
                 }
             }
             // Cancel stale jobs on removal or sell-out, without cancelling siblings.
-            sqlx::query(
-                "DELETE FROM pending WHERE product=? OR (instr(product,?||'#')=1
-                  AND product NOT IN (SELECT value FROM json_each(?)))",
-            )
-            .bind(&p.key)
-            .bind(&p.key)
-            .bind(serde_json::to_string(&keep)?)
-            .execute(&mut *tx)
-            .await?;
+            Self::retain_variant_jobs(&mut tx, &p.key, &keep).await?;
             sqlx::query("INSERT INTO option_stock VALUES(?,?) ON CONFLICT(product)
                          DO UPDATE SET variants=excluded.variants WHERE variants<>excluded.variants")
                 .bind(&p.key).bind(serde_json::to_string(variants)?).execute(&mut *tx).await?;
