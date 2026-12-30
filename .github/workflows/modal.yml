@@ -1,0 +1,38 @@
+name: Modal monitor
+on:
+  pull_request:
+    paths: &paths
+      - "deploy/Modal.*"
+      - "deploy/*modal_job.py"
+      - "rust/**"
+      - "config.example.yaml"
+      - ".github/workflows/modal.yml"
+  push:
+    branches: [main]
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  headed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: python -m pip install modal==1.7.1
+      - run: docker build -t restock-test -f deploy/Modal.Dockerfile .
+      - name: Verify CLI and schedule without deploying
+        run: |
+          container=$(docker create restock-test)
+          docker cp "$container:/usr/local/bin/restock-v2" "$RUNNER_TEMP/restock-v2"
+          docker rm "$container"
+          RESTOCK_TEST_BIN="$RUNNER_TEMP/restock-v2" python -m unittest -v deploy.test_modal_job
+      - name: Replay four products in full Chrome on Xvfb
+        run: |
+          docker run --rm --network none --user restock restock-test \
+            xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" \
+            replay browser::replay::headed_page_restock --exact --ignored --nocapture

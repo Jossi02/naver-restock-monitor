@@ -12,6 +12,9 @@ struct Args {
     /// 한 주기만 조회하고 현재 전송 시각이 된 알림을 처리합니다.
     #[arg(long)]
     once: bool,
+    /// 예약 작업 한 회. 일부 미확인과 저장된 대기는 경고로 남깁니다.
+    #[arg(long, conflicts_with_all = ["once", "check_config"])]
+    scheduled: bool,
     /// 브라우저, DB, 외부 API 없이 설정만 검사합니다.
     #[arg(long, conflicts_with = "once")]
     check_config: bool,
@@ -46,7 +49,14 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let db = State::open(&c.database).await?;
-    let result = engine::run(&c, &db, args.once, shutdown()).await;
+    let result = engine::run(&c, &db, args.once || args.scheduled, shutdown()).await;
     db.pool.close().await;
+    if args.scheduled
+        && let Err(e) = &result
+        && e.is::<engine::Incomplete>()
+    {
+        tracing::warn!("{e}");
+        return Ok(());
+    }
     result
 }
