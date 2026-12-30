@@ -32,7 +32,16 @@ jobs:
           docker rm "$container"
           RESTOCK_TEST_BIN="$RUNNER_TEMP/restock-v2" python -m unittest -v deploy.test_modal_job
       - name: Replay four products in full Chrome on Xvfb
+        timeout-minutes: 3
         run: |
-          docker run --rm --network none --user restock restock-test \
+          # xvfb-run needs a parent for its readiness signal. Chrome's sandbox
+          # needs user namespaces, which Docker's default seccomp policy blocks.
+          profile="$RUNNER_TEMP/chrome-seccomp.json"
+          curl -fsSL --retry 3 -o "$profile" \
+            https://raw.githubusercontent.com/microsoft/playwright/v1.58.2/utils/docker/seccomp_profile.json
+          echo "cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849  $profile" | sha256sum -c -
+          docker run --rm --init --network none --user restock \
+            --cap-drop=ALL --cap-add=SYS_CHROOT --security-opt=no-new-privileges \
+            --security-opt="seccomp=$profile" --shm-size=256m restock-test \
             xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" \
             replay browser::replay::headed_page_restock --exact --ignored --nocapture
