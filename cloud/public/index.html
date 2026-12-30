@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="theme-color" content="#0b564b" />
+    <title>다시입고 · 재고 알림</title>
+    <link rel="icon" href="/mark.svg" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="stylesheet" href="/app.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="flex wrap">
+        <strong class="brand"><img src="/mark.svg" width="34" height="34" alt="" />다시입고</strong>
+        <button id="account" disabled>내 계정</button>
+      </div>
+    </header>
+    <main class="wrap">
+      <div id="notice" role="status">내 목록을 불러오는 중입니다.</div>
+      <div id="content" hidden>
+        <section class="hero">
+          <div class="flex">
+            <h1>관심 상품</h1>
+            <button id="refresh" aria-label="새로고침">↻ 새로고침</button>
+          </div>
+          <div class="metrics">
+            <div>등록 옵션 <strong id="total"></strong></div>
+            <div>구매 가능 <strong id="available"></strong></div>
+            <div>새 알림 <strong id="unread"></strong></div>
+          </div>
+          <p>운영자가 직접 확인한 시점의 정보입니다. 구매 전 상품 페이지에서 다시 확인하세요.</p>
+        </section>
+        <nav aria-label="대시보드">
+          <button data-tab="list" aria-pressed="true">내 목록</button>
+          <button data-tab="inbox" aria-pressed="false">알림함</button>
+          <button data-tab="stock" aria-pressed="false" hidden>재고 관리</button>
+          <button data-tab="access" aria-pressed="false" hidden>초대 관리</button>
+        </nav>
+        <section id="list">
+          <div class="flex">
+            <h2>등록한 옵션 <small id="capacity"></small></h2>
+            <button class="primary" id="add">＋ 상품 등록</button>
+          </div>
+          <div id="watches"></div>
+        </section>
+        <section id="inbox" hidden>
+          <h2>최근 재입고</h2>
+          <p>옵션마다 가장 최근 알림만 보관합니다.</p>
+          <div id="alerts"></div>
+        </section>
+        <section id="stock" hidden>
+          <h2>공유 재고 확인</h2>
+          <p>
+            상품 페이지에서 옵션과 판매 상태를 직접 확인한 뒤 기록하세요. 품절에서 구매 가능으로 바뀌면
+            구독자에게 알림이 전달됩니다.
+          </p>
+          <label
+            >대상 찾기<input type="search" id="query" placeholder="판매처, 상품 번호 또는 옵션"
+          /></label>
+          <div id="targets"></div>
+        </section>
+        <section id="access" hidden>
+          <h2>초대 명단 <small id="seats"></small></h2>
+          <p>
+            이메일을 등록하고 사이트 주소를 직접 알려 주세요. Access에서도 해당 주소의 로그인을 허용해야
+            합니다.
+          </p>
+          <form id="invite" class="flex">
+            <input
+              aria-label="초대 이메일"
+              type="email"
+              name="email"
+              placeholder="name@example.com"
+              required
+              maxlength="254"
+            /><button class="primary">초대 추가</button>
+          </form>
+          <div id="members"></div>
+        </section>
+      </div>
+    </main>
+    <dialog id="new">
+      <form id="register">
+        <div class="flex">
+          <h2>관심 상품 등록</h2>
+          <button type="button" data-close>닫기</button>
+        </div>
+        <label
+          >네이버 브랜드스토어 상품 주소<input
+            type="url"
+            name="url"
+            placeholder="https://brand.naver.com/…"
+            required
+            maxlength="1500"
+        /></label>
+        <label
+          >나만의 상품명<input name="label" placeholder="예) 러닝화" required maxlength="64"
+        /></label>
+        <label
+          >공유 옵션명<input name="variant" placeholder="예) 블랙 / 270" required maxlength="80"
+        /></label>
+        <p>
+          주소와 옵션명은 운영자에게 보입니다. 표시된 옵션 조합을 정확히 입력하고 단일 상품은 ‘기본’으로
+          적어 주세요.
+        </p>
+        <button class="primary wide">등록하기</button>
+      </form>
+    </dialog>
+    <dialog id="settings">
+      <div class="flex">
+        <h2>내 계정</h2>
+        <button data-close>닫기</button>
+      </div>
+      <p id="email"></p>
+      <h3>웹 푸시</h3>
+      <p id="device"></p>
+      <button class="primary wide" id="subscribe">이 기기에서 받기</button>
+      <button class="wide" id="unsubscribe">계정의 푸시 해제</button>
+      <a href="/cdn-cgi/access/logout">로그아웃</a>
+    </dialog>
+  </body>
+</html>

@@ -10,6 +10,9 @@ PC를 꺼 둔 동안 주기적으로 실행하려면 [Modal용 Rust 작업과 �
 
 ## Overview
 
+초대받은 사람들과 재고를 공유하려면 [Cloudflare Workers용 모바일 대시보드](cloud/README.md)를 참고하세요.
+이 버전은 운영자가 직접 확인한 옵션별 상태를 기록하고 구독자에게 알립니다. 네이버 자동 조회나 외부 재입고 서비스 연동은 없습니다.
+
 - `soldout`과 `productStatusType`을 함께 확인하는 보수적인 재고 판정
 - 각각의 `OUT_OF_STOCK` → `IN_STOCK` 전환에 대한 재입고 알림
 - Discord·Telegram의 독립적인 전송과 재시도
