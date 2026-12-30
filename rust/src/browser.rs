@@ -130,6 +130,14 @@ impl Browser {
         );
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let mut driver_cmd = Command::new(m.chromedriver_path.as_deref().unwrap_or("chromedriver"));
+        // Neither ChromeDriver nor its Chrome children need notification credentials.
+        for key in [
+            "DISCORD_WEBHOOK_URL",
+            "TELEGRAM_BOT_TOKEN",
+            "TELEGRAM_CHAT_ID",
+        ] {
+            driver_cmd.env_remove(key);
+        }
         #[cfg(windows)]
         driver_cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
         let mut child = driver_cmd

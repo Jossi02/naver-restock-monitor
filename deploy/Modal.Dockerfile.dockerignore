@@ -1,0 +1,7 @@
+**
+!config.example.yaml
+!rust/Cargo.toml
+!rust/Cargo.lock
+!rust/build.rs
+!rust/src/**/*.rs
+!rust/src/**/*.js

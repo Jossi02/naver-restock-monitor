@@ -15,6 +15,30 @@ pub struct Schedule {
     pub failures: u32,
 }
 
+/// Expected outcomes of a scheduled invocation. A manual --once stays strict.
+#[derive(Debug)]
+pub enum Incomplete {
+    Waiting(i64),
+    Partial,
+}
+
+impl std::fmt::Display for Incomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Waiting(ms) => write!(f, "조회 대기 중 (남은 시간 {ms}ms)"),
+            Self::Partial => write!(f, "일부 상품의 재고를 확인하지 못했습니다"),
+        }
+    }
+}
+
+impl std::error::Error for Incomplete {}
+
+fn check_coverage(confirmed: usize, total: usize) -> Result<()> {
+    ensure!(confirmed > 0, "어떤 상품의 재고도 확인하지 못했습니다");
+    ensure!(confirmed == total, Incomplete::Partial);
+    Ok(())
+}
+
 fn next_delay(m: &Monitor, failures: u32) -> Duration {
     let interval = m.interval_min_seconds
         + (m.interval_max_seconds - m.interval_min_seconds) * fastrand::f64();
@@ -50,7 +74,7 @@ pub(crate) async fn poll(
     loop {
         let remaining = db.blocked("stock").await? - now();
         if remaining > 0 {
-            ensure!(!once, "조회 대기 중 (남은 시간 {remaining}ms)");
+            ensure!(!once, Incomplete::Waiting(remaining));
             tokio::time::sleep(Duration::from_millis(remaining.min(60_000) as u64)).await;
             continue;
         }
@@ -108,11 +132,7 @@ pub(crate) async fn poll(
                     "조회 완료"
                 );
                 if once {
-                    ensure!(
-                        s.confirmed == c.products.len(),
-                        "일부 상품의 재고를 확인하지 못했습니다"
-                    );
-                    return Ok(());
+                    return check_coverage(s.confirmed, c.products.len());
                 }
                 if s.paused {
                     close(session).await;
@@ -219,6 +239,13 @@ pub async fn run_with_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_stock_is_distinct_from_total_failure() {
+        assert!(check_coverage(4, 4).is_ok());
+        assert!(check_coverage(3, 4).unwrap_err().is::<Incomplete>());
+        assert!(!check_coverage(0, 4).unwrap_err().is::<Incomplete>());
+    }
 
     #[test]
     fn failure_delays_never_shorten_the_user_interval() {

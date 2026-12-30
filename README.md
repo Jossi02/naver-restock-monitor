@@ -6,6 +6,8 @@
 
 **상품 URL만으로 등록하려면** [Rust 데스크톱 앱 사용법](rust/README.md)을 참고하세요. Tauri 앱에서 상품을 등록하고 재고별로 검색하거나 PC 알림을 받을 수 있습니다. 아래 안내는 기존 Python 버전 기준입니다.
 
+PC를 꺼 둔 동안 주기적으로 실행하려면 [Modal용 Rust 작업과 비용 설정](deploy/Modal.md)을 참고하세요. 기본 시험은 로컬 상품만 사용합니다. 실제 상품을 예약 조회하려면 자동 접근 권한과 Modal 결제 한도 확인이 필요합니다.
+
 ## Overview
 
 - `soldout`과 `productStatusType`을 함께 확인하는 보수적인 재고 판정

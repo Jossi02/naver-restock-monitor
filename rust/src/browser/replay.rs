@@ -29,7 +29,14 @@ fn fixtures() -> Result<Vec<Value>> {
 #[tokio::test]
 #[ignore = "requires Chrome and ChromeDriver, uses loopback only"]
 async fn page_restock() -> Result<()> {
-    replay(false, false).await
+    replay(false, false, true).await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires a Linux display, Chrome and ChromeDriver, uses loopback only"]
+async fn headed_page_restock() -> Result<()> {
+    replay(false, true, false).await
 }
 
 #[cfg(windows)]
@@ -75,17 +82,17 @@ async fn background_driver_crash_cleanup() -> Result<()> {
 #[tokio::test]
 #[ignore = "requires Windows, Chrome and ChromeDriver, uses loopback only"]
 async fn background_page_restock() -> Result<()> {
-    replay(true, false).await
+    replay(true, false, false).await
 }
 
 #[cfg(windows)]
 #[tokio::test]
 #[ignore = "requires Windows, Chrome and ChromeDriver, uses loopback only"]
 async fn background_selected_restock() -> Result<()> {
-    replay(true, true).await
+    replay(true, true, false).await
 }
 
-async fn replay(background: bool, selected_only: bool) -> Result<()> {
+async fn replay(background: bool, selected_only: bool, headless: bool) -> Result<()> {
     let mut items = fixtures()?;
     let count = items.len();
     assert_eq!(count, 4);
@@ -111,7 +118,7 @@ async fn replay(background: bool, selected_only: bool) -> Result<()> {
     let mut c = Config::desktop(products, root.path().join("test.sqlite"), 3, false, false)?;
     c.monitor.page_options = true;
     c.monitor.background_chrome = background;
-    c.monitor.headless = !background;
+    c.monitor.headless = headless;
     c.monitor.session_setup_wait_seconds = 0.35;
     c.monitor.between_products_min_seconds = 0.;
     c.monitor.between_products_max_seconds = 0.;
@@ -226,7 +233,7 @@ async fn replay(background: bool, selected_only: bool) -> Result<()> {
     let wakes = Default::default();
     let start = std::time::Instant::now();
     let result = async {
-        if background {
+        if !headless {
             let devtools =
                 thirtyfour::extensions::cdp::ChromeDevTools::new(b.driver.handle.clone());
             let cmd = devtools
